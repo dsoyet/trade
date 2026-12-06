@@ -435,3 +435,55 @@ def test_trade_recovery_paginates_and_persists_cursor(gateway):
     assert gateway.records["cursors"]["QQQUSDT"] == 999
     gateway.rest_api.on_trades([], SimpleNamespace(extra={"symbol": "QQQUSDT"}))
     assert "QQQUSDT" in gateway.trade_sync
+
+
+def test_native_binance_subscriptions_deduplicate_and_restore(gateway):
+    from vnpy.trader.object import SubscribeRequest
+
+    gateway = armed_gateway(gateway)
+    market = gateway.md_api
+    market.kline_stream = False
+    packets = []
+    market.send_subscribe_packet = lambda api, channels: packets.append((api, list(channels))) if channels else None
+    req = SubscribeRequest("QQQUSDT_SWAP_BINANCE", Exchange.GLOBAL)
+    gateway.subscribe(req)
+    gateway.subscribe(req)
+    market.subscribe_new_channels()
+    assert len(packets) == 2
+    assert all(len(channels) == len(set(channels)) for _, channels in packets)
+    baseline = dict(packets)
+    packets.clear()
+    market.on_connected()
+    market.public_api.on_connected()
+    assert dict(packets) == baseline
+
+
+def test_trade_history_explicit_track_empty_failure_and_server_id(gateway):
+    gateway = armed_gateway(gateway)
+    emitted = []
+    gateway.on_trade = emitted.append
+    contract = gateway.get_contract_by_name("QQQUSDT")
+    assert gateway.trade_history_status() == ({}, [])
+    gateway.track_trade_history(contract)
+    gateway.track_trade_history(contract)
+    queued = gateway.rest_api.queue.get_nowait()
+    assert gateway.rest_api.queue.empty()
+    assert queued.params["endTime"] - queued.params["startTime"] == 24 * 60 * 60 * 1000
+    assert gateway.trade_history_status()[0][contract.vt_symbol]["sync_in_progress"]
+    queued.on_failed(429, queued)
+    assert gateway.trade_history_status()[0][contract.vt_symbol]["state"] == "failed"
+    gateway.rest_api.pending.clear()
+    gateway.track_trade_history(contract)
+    queued = gateway.rest_api.queue.get_nowait()
+    gateway.rest_api.on_trades([], queued)
+    assert gateway.trade_history_status()[0][contract.vt_symbol]["state"] == "synchronized_empty"
+    row = dict(
+        symbol="QQQUSDT", id=99, orderId=902, price="500", qty=".05",
+        side="BUY", positionSide="BOTH", time=1770000000000,
+    )
+    gateway.accept_trade(row, "rest_recovery")
+    gateway.accept_trade(dict(row, clientOrderId="other"), "private_ws")
+    assert len(emitted) == 1 and emitted[0].tradeid == "QQQUSDT:99"
+    assert emitted[0].orderid == "QQQUSDT:exchange:902"
+    assert emitted[0].extra["order_reference"] == "exchange_order_id"
+    assert gateway.trade_history_status()[0][contract.vt_symbol]["available_count"] == 1

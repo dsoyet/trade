@@ -5,10 +5,12 @@ import json
 import math
 import time
 import uuid
+from collections import Counter
 from datetime import datetime, timezone
 from decimal import Decimal
 from threading import RLock
 
+import httpx
 from vnpy.trader.constant import Direction, Exchange, Offset, OrderType, Status
 from vnpy.trader.event import EVENT_TIMER
 from vnpy.trader.object import AccountData, PositionData, OrderData, TradeData
@@ -20,6 +22,8 @@ from vnpy_binance.linear_gateway import (
     STATUS_BINANCE2VT,
     ORDERTYPE_BINANCE2VT,
 )
+
+from .binance_history import query_klines
 
 PAPI = "https://papi.binance.com"
 PUBLIC = "https://fapi.binance.com"
@@ -34,6 +38,8 @@ READ_PATHS = {
     "/papi/v1/um/positionSide/dual",
 }
 TERMINAL = {"FILLED", "CANCELED", "EXPIRED", "EXPIRED_IN_MATCH", "REJECTED"}
+TRADE_PAGE_SIZE = 1000
+TRADE_INITIAL_WINDOW_MS = 24 * 60 * 60 * 1000
 
 
 def offset_for(side, position_side, reduce=False):
@@ -178,34 +184,68 @@ class PortfolioRestApi(RestApi):
             if key not in active and row.get("status") not in TERMINAL:
                 self.query_one(row["symbol"], row["clientOrderId"])
 
-    def query_trades(self, symbol, from_id=None):
-        params = {"symbol": symbol, "limit": 1000}
+    def query_trades(self, symbol, from_id=None, *, continuation=False):
+        gateway = self.gateway
+        with gateway.record_lock:
+            if symbol in gateway.trade_history_inflight and not continuation:
+                return
+            gateway.trade_history_inflight.add(symbol)
+        params = {"symbol": symbol, "limit": TRADE_PAGE_SIZE}
         if from_id is not None:
             params["fromId"] = from_id
         else:
-            params["startTime"] = int(time.time() * 1000) - 86400000
-        self.add_request(
-            "GET",
-            "/papi/v1/um/userTrades",
-            params=params,
-            callback=self.on_trades,
-            extra={"symbol": symbol},
-        )
+            params["endTime"] = int(time.time() * 1000)
+            params["startTime"] = params["endTime"] - TRADE_INITIAL_WINDOW_MS
+        try:
+            self.add_request(
+                "GET",
+                "/papi/v1/um/userTrades",
+                params=params,
+                callback=self.on_trades,
+                on_failed=lambda status, req: gateway.trade_history_failed(
+                    req.extra["symbol"], f"TRADE_HISTORY_HTTP_{status}"
+                ),
+                on_error=lambda _, exc, __, req: gateway.trade_history_failed(
+                    req.extra["symbol"], type(exc).__name__
+                ),
+                extra={"symbol": symbol, "from_id": from_id, "start_ms": params.get("startTime")},
+            )
+        except Exception:
+            gateway.trade_history_failed(symbol, "TRADE_HISTORY_QUEUE_FAILED")
+            raise
 
     def on_trades(self, data, request):
         symbol = request.extra["symbol"]
-        for row in data:
-            self.gateway.accept_trade(dict(row, symbol=symbol), "rest_recovery")
-        if data:
-            with self.gateway.record_lock:
-                self.gateway.records["cursors"][symbol] = max(
-                    int(r["id"]) for r in data
-                )
-                self.gateway.persist_records()
-        if len(data) == 1000:
-            self.query_trades(symbol, max(int(r["id"]) for r in data) + 1)
-        else:
-            self.gateway.trade_sync.add(symbol)
+        gateway = self.gateway
+        if not isinstance(data, list) or len(data) > TRADE_PAGE_SIZE:
+            raise ValueError("TRADE_HISTORY_INVALID_PAGE")
+        if any(row.get("symbol", symbol) != symbol for row in data):
+            raise ValueError("TRADE_HISTORY_SYMBOL_MISMATCH")
+        ids = [int(row["id"]) for row in data]
+        next_id = max(ids) + 1 if ids else None
+        previous_start = request.extra.get("from_id")
+        if next_id is not None and previous_start is not None and min(ids) < previous_start:
+            raise ValueError("TRADE_HISTORY_CURSOR_DID_NOT_ADVANCE")
+        for row in sorted(data, key=lambda row: int(row["id"])):
+            gateway.accept_trade(dict(row, symbol=symbol), "rest_recovery")
+        with gateway.record_lock:
+            if (start := request.extra.get("start_ms")) is not None:
+                # No trades means there is no cursor. A later poll will use a new
+                # rolling window, so its lower bound must also move forward.
+                bounds = gateway.records.setdefault("trade_history_start_ms", {})
+                if symbol not in gateway.records["cursors"]:
+                    bounds[symbol] = start
+            if ids:
+                cursors = gateway.records["cursors"]
+                cursors[symbol] = max(cursors.get(symbol, -1), next_id - 1)
+            gateway.persist_records()
+            if len(data) < TRADE_PAGE_SIZE:
+                gateway.trade_sync.add(symbol)
+                gateway.trade_history_inflight.discard(symbol)
+                gateway.trade_history_errors.pop(symbol, None)
+                gateway.trade_history_last_sync[symbol] = datetime.now(timezone.utc).isoformat()
+                return
+        self.query_trades(symbol, next_id, continuation=True)
 
     def start_user_stream(self):
         if not self.gateway.closing:
@@ -418,7 +458,11 @@ class BinancePortfolioGateway(BinanceLinearGateway):
         self.record_lock = RLock()
         self.journal = None
         self.trade_sync = set()
+        self.trade_history_inflight = set()
+        self.trade_history_errors = {}
+        self.trade_history_last_sync = {}
         self.emitted_trades = set()
+        self.emitted_trade_counts = Counter()
         self.uncertain = set()
         self.allowed_symbols = None
         self.max_quantity = None
@@ -501,9 +545,56 @@ class BinancePortfolioGateway(BinanceLinearGateway):
         self.rest_api.query_account()
         self.rest_api.query_position()
         self.rest_api.query_order()
-        symbols = {r["symbol"] for r in orders} | {r["symbol"] for r in trades}
-        for symbol in symbols:
-            self.rest_api.query_trades(symbol, self.records["cursors"].get(symbol))
+        with self.record_lock:
+            tracked = {symbol: self.records["cursors"].get(symbol) for symbol in self.tracked_trade_symbols()}
+        for symbol, cursor in sorted(tracked.items()):
+            self.rest_api.query_trades(symbol, cursor + 1 if cursor is not None else None)
+
+    def tracked_trade_symbols(self):
+        return (
+            set(self.records.get("tracked_trade_symbols", ()))
+            | set(self.records["cursors"])
+            | {r["symbol"] for r in self.records["orders"].values()}
+            | {r["symbol"] for r in self.records["trades"].values()}
+        )
+
+    def track_trade_history(self, contract):
+        with self.record_lock:
+            tracked = self.records.setdefault("tracked_trade_symbols", [])
+            if contract.name not in tracked:
+                tracked.append(contract.name)
+                self.persist_records()
+            cursor = self.records["cursors"].get(contract.name)
+        self.rest_api.query_trades(contract.name, cursor + 1 if cursor is not None else None)
+
+    def trade_history_failed(self, symbol, error):
+        with self.record_lock:
+            self.trade_history_inflight.discard(symbol)
+            self.trade_history_errors[symbol] = error
+
+    def trade_history_status(self):
+        with self.record_lock:
+            by_symbol = {}
+            for symbol in sorted(self.tracked_trade_symbols()):
+                contract = self.get_contract_by_name(symbol)
+                if contract is None:
+                    continue
+                count = self.emitted_trade_counts[symbol]
+                error = self.trade_history_errors.get(symbol)
+                synchronized = symbol in self.trade_sync and not error
+                state = "failed" if error else (
+                    "synchronized" if count else "synchronized_empty"
+                ) if synchronized else "partial" if count else "not_synchronized"
+                by_symbol[contract.vt_symbol] = {
+                    "state": state,
+                    "synchronized": synchronized,
+                    "available_count": count,
+                    "sync_in_progress": symbol in self.trade_history_inflight,
+                    "coverage_start_ms": self.records.get("trade_history_start_ms", {}).get(symbol),
+                    "last_success_at": self.trade_history_last_sync.get(symbol),
+                    "error": error,
+                }
+            return by_symbol, sorted(self.trade_sync - self.trade_history_errors.keys())
 
     @staticmethod
     def order_key(row):
@@ -592,8 +683,6 @@ class BinancePortfolioGateway(BinanceLinearGateway):
         with self.record_lock:
             if key in self.emitted_trades:
                 return
-            self.records["trades"][key] = row
-            self.persist_records()
             client = row.get("clientOrderId")
             if not client:
                 match = next(
@@ -607,21 +696,6 @@ class BinancePortfolioGateway(BinanceLinearGateway):
                 )
                 if match:
                     client = match["clientOrderId"]
-            if not client:
-
-                def resolved(data, request):
-                    self.accept_order(data, "trade_order_recovery")
-                    self.accept_trade(
-                        dict(row, clientOrderId=data["clientOrderId"]), source
-                    )
-
-                self.rest_api.add_request(
-                    "GET",
-                    "/papi/v1/um/order",
-                    params={"symbol": row["symbol"], "orderId": row["orderId"]},
-                    callback=resolved,
-                )
-                return
             contract = self.get_contract_by_name(row["symbol"])
             if not contract:
                 raise ValueError("PORTFOLIO_UNKNOWN_TRADE_CONTRACT")
@@ -629,7 +703,7 @@ class BinancePortfolioGateway(BinanceLinearGateway):
             trade = TradeData(
                 symbol=contract.symbol,
                 exchange=Exchange.GLOBAL,
-                orderid=row["symbol"] + ":" + client,
+                orderid=f'{row["symbol"]}:{client}' if client else f'{row["symbol"]}:exchange:{row["orderId"]}',
                 tradeid=key,
                 direction=direction,
                 offset=offset_for(row["side"], row.get("positionSide", "BOTH")),
@@ -641,15 +715,17 @@ class BinancePortfolioGateway(BinanceLinearGateway):
             trade.extra = {
                 "exchange_trade_id": str(row["id"]),
                 "exchange_order_id": str(row["orderId"]),
+                "order_reference": "client_order_id" if client else "exchange_order_id",
                 "position_side": row.get("positionSide", "BOTH"),
                 "commission": row.get("commission"),
                 "commission_asset": row.get("commissionAsset"),
                 "realized_pnl": row.get("realizedPnl"),
                 "source": source,
             }
-            self.records["trades"][key] = dict(row, clientOrderId=client)
+            self.records["trades"][key] = dict(row, clientOrderId=client) if client else row
             self.persist_records()
             self.emitted_trades.add(key)
+            self.emitted_trade_counts[row["symbol"]] += 1
             self.on_trade(trade)
 
     def query_account(self):
@@ -797,7 +873,11 @@ class BinancePortfolioGateway(BinanceLinearGateway):
         )
 
     def query_history(self, req):
-        raise NotImplementedError("USE_NATIVE_PUBLIC_HISTORY_SEPARATELY")
+        proxy = None
+        if self.rest_api.proxy_host and self.rest_api.proxy_port:
+            proxy = f"http://{self.rest_api.proxy_host}:{self.rest_api.proxy_port}"
+        with httpx.Client(base_url=PUBLIC, proxy=proxy, trust_env=False) as client:
+            return query_klines(req, self, client)
 
     def close(self):
         self.closing = True

@@ -2,12 +2,14 @@
 
 from copy import copy, deepcopy
 from concurrent.futures import Future
+from math import isfinite
 from threading import Timer
 
 from vnpy.event import Event
 from vnpy_rpcservice.rpc_service import RpcServiceApp
 from vnpy_rpcservice.rpc_service.engine import RpcEngine
 from vnpy.trader.event import EVENT_TIMER
+from vnpy.trader.gateway import BaseGateway
 
 CONTROL_EVENT = "eCentralRead"
 TABLES = (
@@ -45,9 +47,22 @@ class CentralRpcEngine(RpcEngine):
             self.server.register(read)
         self.server.register(self.get_gateway_snapshot)
         self.server.register(self.get_server_status)
+        self.server.register(self.get_market_data_state)
+        self.server.register(self.query_history)
+        self.server.register(self.get_trade_history_status)
+        self.server.register(self.track_trade_history)
         self.server.register(self.connect_gateway)
         self.server.register(self.wake_clients)
         self.server.register(self.pub_probe)
+        runtime = self.main_engine.runtime
+        if "transactional_rpc" in runtime.cfg:
+            from trading_mcp.phase1_guard import TradingGuard
+
+            TradingGuard(
+                self.main_engine,
+                runtime.cfg["transactional_rpc"],
+                runtime.root / "mcp-trading-operations.sqlite3",
+            ).install(self.server)
 
     def load_setting(self):
         # The shared server config is authoritative; never inherit wildcard defaults.
@@ -91,6 +106,64 @@ class CentralRpcEngine(RpcEngine):
 
     def get_server_status(self):
         return self.main_engine.runtime.snapshot()
+
+    def query_history(self, req, gateway_name):
+        gateway = self.main_engine.gateways.get(gateway_name)
+        if gateway is None:
+            raise ValueError("UNKNOWN_OR_DISABLED_GATEWAY")
+        if type(gateway).query_history is BaseGateway.query_history:
+            raise NotImplementedError("HISTORY_UNSUPPORTED")
+        return self.main_engine.query_history(req, gateway_name)
+
+    def get_market_data_state(self, gateway_name, vt_symbol, stale_after_seconds=60):
+        runtime = self.main_engine.runtime
+        if gateway_name not in runtime.status.rows:
+            raise ValueError("UNKNOWN_GATEWAY")
+        if (
+            type(stale_after_seconds) not in (int, float)
+            or not isfinite(stale_after_seconds)
+            or not 1 <= stale_after_seconds <= 86400
+        ):
+            raise ValueError("INVALID_STALE_THRESHOLD")
+        return self.read_on_event_thread(
+            lambda: runtime.market_data_state(gateway_name, vt_symbol, stale_after_seconds)
+        )
+
+    def get_trade_history_status(self, gateway_name, vt_symbol=None):
+        row = self.main_engine.runtime.snapshot()["gateways"].get(gateway_name)
+        if row is None:
+            raise ValueError("UNKNOWN_GATEWAY")
+        symbols = row.get("trade_history")
+        result = {
+            "gateway": gateway_name,
+            "connection": row["state"],
+            "initialized": row["trades_initialized"],
+            "state": row.get("trade_history_state", "coverage_not_reported"),
+            "scope": row.get("trade_history_scope"),
+            "symbols": symbols,
+        }
+        if vt_symbol is not None:
+            result["symbol"] = (symbols or {}).get(vt_symbol, {
+                "state": "not_synchronized" if symbols is not None else "coverage_not_reported",
+                "synchronized": False,
+            })
+        return result
+
+    def track_trade_history(self, gateway_name, vt_symbol):
+        runtime = self.main_engine.runtime
+        if gateway_name not in runtime.status.rows:
+            raise ValueError("UNKNOWN_GATEWAY")
+        gateway = self.main_engine.gateways.get(gateway_name)
+        track = getattr(gateway, "track_trade_history", None)
+        if track is None:
+            raise NotImplementedError("TRADE_HISTORY_TRACKING_UNSUPPORTED")
+        if not runtime.status.snapshot()[gateway_name]["authenticated"]:
+            raise RuntimeError("GATEWAY_NOT_AUTHENTICATED")
+        contract = self.main_engine.get_contract(vt_symbol)
+        if contract is None or contract.gateway_name != gateway_name:
+            raise ValueError("CONTRACT_GATEWAY_MISMATCH_OR_NOT_INITIALIZED")
+        track(contract)
+        return self.get_trade_history_status(gateway_name, vt_symbol)
 
     def connect_gateway(self, gateway_name):
         # No caller-provided credentials/configuration are accepted by RPC.

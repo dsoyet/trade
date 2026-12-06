@@ -64,6 +64,8 @@ uv run --no-sync trading-rpc-check --gateway BINANCE_SPOT_LIVE --gateway BINANCE
 
 原生RPC使用pickle，不是安全的公网协议。仅允许本机；跨机时使用SSH隧道或私有VPN。配置`trusted_network=true`才可绑定明确私网IPv4，不允许`*`、`0.0.0.0`或公网IP。可信RPC调用者实际上属于同一权限域，不向不可信客户端开放。
 
+[行情与成交查询](docs/MARKET-DATA.md)提供独立 RPC 客户端示例、同步范围和 OVH 验证结果。
+
 ## 停止、重连及状态
 
 ```powershell

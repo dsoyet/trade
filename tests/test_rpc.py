@@ -2,14 +2,15 @@ import json
 import os
 import subprocess
 import sys
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
 from vnpy.rpc import RpcClient
 from vnpy.rpc.client import RemoteException
 from vnpy.trader.engine import MainEngine
-from vnpy.trader.object import OrderRequest, SubscribeRequest, PositionData
-from vnpy.trader.constant import Direction, Exchange, OrderType
+from vnpy.trader.object import HistoryRequest, OrderRequest, SubscribeRequest, PositionData
+from vnpy.trader.constant import Direction, Exchange, Interval, OrderType
 
 from trading_server.bootstrap import prepare
 from trading_server.client import add_remote
@@ -51,6 +52,38 @@ def test_native_rpc_and_gui_gateway_entries_block_trades(runtime):
                 getattr(client, method)(None, "CTP_LIVE", timeout=2000)
         assert not runtime.main.gateways["CTP_LIVE"].requests
         assert not runtime.main.gateways["CTP_LIVE"].cancels
+    finally:
+        client.wake_clients(timeout=1000)
+        client.stop()
+        client.join()
+
+
+def test_rpc_reports_native_tick_freshness_and_legacy_query(runtime):
+    client = RpcClient()
+    client.callback = lambda *args: None
+    client.subscribe_topic("")
+    client.start(runtime.cfg["rpc"]["rep"], runtime.cfg["rpc"]["pub"])
+    name = "CTP_LIVE"
+    symbol = name + "_SYMBOL"
+    vt_symbol = symbol + ".LOCAL"
+    try:
+        assert client.get_market_data_state(name, vt_symbol)["state"] == "not_subscribed"
+        assert client.subscribe(SubscribeRequest(symbol, Exchange.LOCAL), name) is None
+        wait_for(lambda: client.get_market_data_state(name, vt_symbol)["state"] == "live")
+        state = client.get_market_data_state(name, vt_symbol)
+        assert state["requested_at"] and state["received_at"]
+        assert state["tick"].last_price == client.get_tick(vt_symbol).last_price == 100
+        assert state["unsubscribe_reason"] == "NO_GATEWAY_LEVEL_UNSUBSCRIBE_RPC"
+        with runtime.mutex:
+            runtime.market_receipts[(name, vt_symbol)] = datetime.now(timezone.utc) - timedelta(minutes=2)
+        assert client.get_market_data_state(name, vt_symbol)["state"] == "stale"
+        runtime.status.disconnected(name)
+        assert client.get_market_data_state(name, vt_symbol)["state"] == "disconnected"
+        request = HistoryRequest(symbol, Exchange.LOCAL, datetime.now(timezone.utc), interval=Interval.MINUTE)
+        with pytest.raises(RemoteException, match="HISTORY_UNSUPPORTED"):
+            client.query_history(request, name)
+        with pytest.raises(RemoteException, match="TRADE_HISTORY_TRACKING_UNSUPPORTED"):
+            client.track_trade_history(name, vt_symbol)
     finally:
         client.wake_clients(timeout=1000)
         client.stop()

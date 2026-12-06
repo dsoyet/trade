@@ -2,6 +2,7 @@ import json
 import os
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from pathlib import Path
 from threading import RLock
 from copy import copy
@@ -28,6 +29,8 @@ class Runtime:
         self.connections = {}
         self.mutex = RLock()
         self.contract_owners = {}
+        self.market_subscriptions = {}
+        self.market_receipts = {}
         self.status = Status(cfg["gateways"])
         self.policy = Policy(cfg.get("allow_trading", False))
         try:
@@ -39,6 +42,7 @@ class Runtime:
             utility.TRADER_DIR = self.root
             utility.TEMP_DIR = self.root / ".vntrader"
             from vnpy.trader.engine import MainEngine
+            from vnpy.trader.event import EVENT_TICK
             from vnpy.trader.logger import logger
 
             logger.remove()
@@ -71,6 +75,7 @@ class Runtime:
 
             self.main = MainEngine()
             self.main.runtime = self
+            self.main.event_engine.register(EVENT_TICK, self.record_market_tick)
             # Enforce at the GUI/MainEngine entry as well as Gateway/native calls.
             for method in ("send_order", "cancel_order", "send_quote", "cancel_quote"):
                 from .safety import wrap
@@ -87,7 +92,12 @@ class Runtime:
                     not contract or contract.gateway_name != gateway_name
                 ):
                     raise ValueError("CONTRACT_GATEWAY_MISMATCH_OR_NOT_INITIALIZED")
-                return native_subscribe(req, gateway_name)
+                result = native_subscribe(req, gateway_name)
+                with self.mutex:
+                    self.market_subscriptions.setdefault(
+                        (gateway_name, req.vt_symbol), datetime.now(timezone.utc)
+                    )
+                return result
 
             self.main.subscribe = subscribe
             for method in ("send_order", "cancel_order"):
@@ -148,6 +158,42 @@ class Runtime:
                 )
                 return False
             return True
+
+    def record_market_tick(self, event):
+        tick = event.data
+        with self.mutex:
+            self.market_receipts[(tick.gateway_name, tick.vt_symbol)] = datetime.now(timezone.utc)
+
+    def market_data_state(self, gateway_name, vt_symbol, stale_after_seconds):
+        row = self.status.snapshot()[gateway_name]
+        with self.mutex:
+            key = (gateway_name, vt_symbol)
+            subscribed = self.market_subscriptions.get(key)
+            received = self.market_receipts.get(key)
+        tick = self.main.get_tick(vt_symbol)
+        if tick is not None and tick.gateway_name != gateway_name:
+            tick = None
+            received = None
+        age = (datetime.now(timezone.utc) - received).total_seconds() if received else None
+        if not row["network"] or row["state"] in {"DISABLED", "DISCONNECTED", "STOPPED"}:
+            state = "disconnected"
+        elif tick is None:
+            state = "awaiting_first_tick" if subscribed else "not_subscribed"
+        else:
+            state = "stale" if age is None or age >= stale_after_seconds else "live"
+        return {
+            "state": state,
+            "connection": row["state"],
+            "gateway": gateway_name,
+            "vt_symbol": vt_symbol,
+            "requested_at": subscribed.isoformat() if subscribed else None,
+            "received_at": received.isoformat() if received else None,
+            "age_seconds": age,
+            "stale_after_seconds": stale_after_seconds,
+            "unsubscribe_supported": False,
+            "unsubscribe_reason": "NO_GATEWAY_LEVEL_UNSUBSCRIBE_RPC",
+            "tick": copy(tick),
+        }
 
     def position_complete(self, name, seen):
         from vnpy.event import Event
@@ -301,18 +347,32 @@ class Runtime:
             )
 
     def snapshot(self):
-        from datetime import datetime, timezone
-
         rows = self.status.snapshot()
         for name, row in rows.items():
             if row["kind"] == "binance_portfolio" and name in self.main.gateways:
                 gateway = self.main.gateways[name]
+                history, synced = gateway.trade_history_status()
+                initialized = bool(history) and all(
+                    item["synchronized"] for item in history.values()
+                )
+                count = sum(item["available_count"] for item in history.values())
+                if initialized:
+                    history_state = "synchronized" if count else "synchronized_empty"
+                elif synced or count:
+                    history_state = "partial"
+                elif any(item["error"] for item in history.values()):
+                    history_state = "failed"
+                else:
+                    history_state = "not_synchronized"
                 row.update(
                     trading_enabled=gateway.trading_enabled
                     and self.policy.allow_trading,
                     uncertain_order_count=len(gateway.uncertain),
                     trade_history_scope="tracked_um_symbols; initial_24h_then_persisted_cursor",
-                    trade_history_synced_symbols=sorted(gateway.trade_sync),
+                    trade_history_synced_symbols=synced,
+                    trade_history=history,
+                    trade_history_state=history_state,
+                    trades_initialized=initialized,
                     trading_ready=(
                         row["state"] == "READY"
                         and gateway.stream_connected
