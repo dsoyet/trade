@@ -7,10 +7,23 @@ from functools import wraps
 from copy import copy
 from datetime import datetime, timezone
 from importlib import import_module
+from math import isfinite
 from tzlocal import get_localzone
 
 from .safety import protect
 from .time_semantics import utc_time
+
+
+def ib_has_quote(tick):
+    """Reject IB's unavailable price/size pairs before they enter the OMS."""
+    return any(
+        isfinite(price) and (price not in (-1, 0) or size > 0)
+        for price, size in (
+            (tick.bid_price_1, tick.bid_volume_1),
+            (tick.ask_price_1, tick.ask_volume_1),
+            (tick.last_price, tick.last_volume),
+        )
+    )
 
 
 def defer_disconnected_subscriptions(api):
@@ -319,6 +332,7 @@ def instrument(gateway, kind, status, policy, collision_check, position_complete
         from vnpy_ib.ib_gateway import generate_ib_contract
 
         api = gateway.api
+        before(gateway, "on_tick", lambda p: ib_has_quote(p["data"]))
         contracts = []
         for vt_symbol in ib_market_contracts:
             symbol, exchange = vt_symbol.rsplit(".", 1)
