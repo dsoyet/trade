@@ -10,6 +10,7 @@ from copy import copy
 from filelock import FileLock
 
 from .config import settings
+from .market_leases import MarketLeases
 from .safety import Policy
 from .status import Status
 
@@ -42,7 +43,7 @@ class Runtime:
             utility.TRADER_DIR = self.root
             utility.TEMP_DIR = self.root / ".vntrader"
             from vnpy.trader.engine import MainEngine
-            from vnpy.trader.event import EVENT_TICK
+            from vnpy.trader.event import EVENT_TICK, EVENT_TIMER
             from vnpy.trader.logger import logger
 
             logger.remove()
@@ -76,6 +77,8 @@ class Runtime:
             self.main = MainEngine()
             self.main.runtime = self
             self.main.event_engine.register(EVENT_TICK, self.record_market_tick)
+            self.market_leases = MarketLeases(self)
+            self.main.event_engine.register(EVENT_TIMER, self.market_leases.expire)
             # Enforce at the GUI/MainEngine entry as well as Gateway/native calls.
             for method in ("send_order", "cancel_order", "send_quote", "cancel_quote"):
                 from .safety import wrap
@@ -85,7 +88,7 @@ class Runtime:
             self.main.connect = self.gui_connect
             native_subscribe = self.main.subscribe
 
-            def subscribe(req, gateway_name):
+            def subscribe_market(req, gateway_name):
                 contract = self.main.get_contract(req.vt_symbol)
                 is_ib_query = not contract and self.entry(gateway_name)["kind"] == "ib"
                 if not is_ib_query and (
@@ -98,6 +101,17 @@ class Runtime:
                         (gateway_name, req.vt_symbol), datetime.now(timezone.utc)
                     )
                 return result
+
+            self.subscribe_market = subscribe_market
+
+            def subscribe(req, gateway_name):
+                with self.mutex:
+                    key = gateway_name, req.vt_symbol
+                    if key in self.market_leases.pinned:
+                        return None
+                    result = None if key in self.market_leases.upstream else subscribe_market(req, gateway_name)
+                    self.market_leases.pinned.add(key)
+                    return result
 
             self.main.subscribe = subscribe
             for method in ("send_order", "cancel_order"):
@@ -161,8 +175,10 @@ class Runtime:
 
     def record_market_tick(self, event):
         tick = event.data
+        key = tick.gateway_name, tick.vt_symbol
         with self.mutex:
-            self.market_receipts[(tick.gateway_name, tick.vt_symbol)] = datetime.now(timezone.utc)
+            if key in self.market_subscriptions:
+                self.market_receipts[key] = datetime.now(timezone.utc)
 
     def market_data_state(self, gateway_name, vt_symbol, stale_after_seconds):
         row = self.status.snapshot()[gateway_name]
@@ -175,9 +191,11 @@ class Runtime:
             tick = None
             received = None
         age = (datetime.now(timezone.utc) - received).total_seconds() if received else None
-        if not row["network"] or row["state"] in {"DISABLED", "DISCONNECTED", "STOPPED"}:
+        gateway = self.main.gateways.get(gateway_name)
+        can_release = callable(getattr(gateway, "unsubscribe", None))
+        if not row["network"] or not row["market_data_connected"] or row["state"] in {"DISABLED", "DISCONNECTED", "STOPPED"}:
             state = "disconnected"
-        elif tick is None:
+        elif tick is None or received is None or not (tick.last_price or (tick.bid_price_1 and tick.ask_price_1)):
             state = "awaiting_first_tick" if subscribed else "not_subscribed"
         else:
             state = "stale" if age is None or age >= stale_after_seconds else "live"
@@ -189,9 +207,10 @@ class Runtime:
             "requested_at": subscribed.isoformat() if subscribed else None,
             "received_at": received.isoformat() if received else None,
             "age_seconds": age,
+            "queried_at": datetime.now(timezone.utc).isoformat(),
             "stale_after_seconds": stale_after_seconds,
-            "unsubscribe_supported": False,
-            "unsubscribe_reason": "NO_GATEWAY_LEVEL_UNSUBSCRIBE_RPC",
+            "unsubscribe_supported": can_release,
+            "unsubscribe_reason": None if can_release else "NO_GATEWAY_LEVEL_UNSUBSCRIBE_RPC",
             "tick": copy(tick),
         }
 
@@ -320,6 +339,7 @@ class Runtime:
                 self.status.update(
                     name,
                     network=True,
+                    market_data_connected=True,
                     authenticated=True,
                     account_initialized=True,
                     positions_initialized=True,

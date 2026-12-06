@@ -90,6 +90,32 @@ def test_rpc_reports_native_tick_freshness_and_legacy_query(runtime):
         client.join()
 
 
+def test_market_leases_share_limit_expire_and_report_unsupported(runtime, monkeypatch):
+    name = "CTP_LIVE"
+    symbol = name + "_SYMBOL.LOCAL"
+    gateway = runtime.main.gateways[name]
+    clock = iter([10] * 100)
+    monkeypatch.setattr("trading_server.market_leases.monotonic", lambda: next(clock, 10))
+    leases = runtime.market_leases
+    leases.limits.update(max_leases=2, max_symbols_per_gateway=1)
+    with pytest.raises(NotImplementedError, match="MARKET_SUBSCRIPTION_NOT_RELEASABLE"):
+        leases.acquire(name, symbol, True)
+    first = leases.acquire(name, symbol, False)["lease_id"]
+    second = leases.acquire(name, symbol, False)["lease_id"]
+    assert first != second and len(gateway.subscriptions) == 1
+    with pytest.raises(RuntimeError, match="MARKET_SUBSCRIPTION_LIMIT"):
+        leases.acquire(name, symbol, False)
+    assert leases.release(first)["upstream"] == "shared"
+    assert leases.release(second)["upstream"] == "retained_unsupported"
+    unsubscribed = []
+    monkeypatch.setattr(gateway, "unsubscribe", unsubscribed.append, raising=False)
+    third = leases.acquire(name, symbol, True)["lease_id"]
+    monkeypatch.setattr("trading_server.market_leases.monotonic", lambda: 100)
+    leases.expire()
+    assert not leases.release(third)["released"]
+    assert len(unsubscribed) == 1 and not leases.upstream
+
+
 def test_multi_gateway_ids_routes_and_cache_resync(runtime, tmp_path):
     engine, gateways = connect_client(runtime, tmp_path / "client")
     try:

@@ -48,6 +48,8 @@ class CentralRpcEngine(RpcEngine):
         self.server.register(self.get_gateway_snapshot)
         self.server.register(self.get_server_status)
         self.server.register(self.get_market_data_state)
+        self.server.register(self.acquire_market_data)
+        self.server.register(self.release_market_data)
         self.server.register(self.query_history)
         self.server.register(self.get_trade_history_status)
         self.server.register(self.track_trade_history)
@@ -78,6 +80,14 @@ class CentralRpcEngine(RpcEngine):
         callback, future = event.data
         try:
             future.set_result(callback())
+        except (ValueError, RuntimeError, NotImplementedError) as exc:
+            if str(exc) in {
+                "CONTRACT_NOT_AVAILABLE", "MARKET_DISCONNECTED",
+                "MARKET_SUBSCRIPTION_NOT_RELEASABLE", "MARKET_SUBSCRIPTION_LIMIT",
+            }:
+                future.set_exception(exc)
+            else:
+                future.set_exception(RuntimeError("SNAPSHOT_READ_FAILED"))
         except Exception:
             future.set_exception(RuntimeError("SNAPSHOT_READ_FAILED"))
 
@@ -144,10 +154,30 @@ class CentralRpcEngine(RpcEngine):
         }
         if vt_symbol is not None:
             result["symbol"] = (symbols or {}).get(vt_symbol, {
-                "state": "not_synchronized" if symbols is not None else "coverage_not_reported",
+                "state": "not_tracked" if symbols is not None else "coverage_not_reported",
                 "synchronized": False,
             })
         return result
+
+    def acquire_market_data(self, gateway_name, vt_symbol, require_release=True):
+        runtime = self.main_engine.runtime
+
+        def acquire():
+            with runtime.mutex:
+                return runtime.market_leases.acquire(gateway_name, vt_symbol, require_release)
+
+        return self.read_on_event_thread(acquire)
+
+    def release_market_data(self, lease_id):
+        if not isinstance(lease_id, str) or len(lease_id) != 32:
+            raise ValueError("MARKET_LEASE_INVALID")
+        runtime = self.main_engine.runtime
+
+        def release():
+            with runtime.mutex:
+                return runtime.market_leases.release(lease_id)
+
+        return self.read_on_event_thread(release)
 
     def track_trade_history(self, gateway_name, vt_symbol):
         runtime = self.main_engine.runtime

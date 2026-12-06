@@ -2,7 +2,7 @@
 
 import inspect
 import time
-from threading import local
+from threading import RLock, local
 from functools import wraps
 from copy import copy
 from datetime import datetime, timezone
@@ -42,6 +42,69 @@ def fix_spot_stream_endpoint(api):
         return original(host, *args, **kwargs)
 
     api.init = initialize
+
+
+def add_binance_market_unsubscribe(gateway):
+    """Use vn.py's channel sets and WebSocket clients for market release."""
+    from websocket import WebSocketConnectionClosedException
+
+    api = gateway.md_api
+    public = getattr(api, "public_api", None)
+    mutex = RLock()
+
+    def serialize(obj, name):
+        original = getattr(obj, name)
+
+        @wraps(original)
+        def wrapped(*args, **kwargs):
+            with mutex:
+                return original(*args, **kwargs)
+
+        setattr(obj, name, wrapped)
+
+    for name in ("subscribe", "subscribe_new_channels", "on_connected"):
+        serialize(api, name)
+    if public is not None:
+        serialize(public, "on_connected")
+
+    original_packet = api.on_packet
+
+    def on_packet(packet):
+        name = packet.get("stream", "").split("@", 1)[0] if public else packet.get("s", "")
+        with mutex:
+            contract = gateway.get_contract_by_name(name.upper()) if name else None
+            if contract and contract.symbol in api.ticks:
+                original_packet(packet)
+
+    api.on_packet = on_packet
+
+    def unsubscribe(req):
+        with mutex:
+            contract = gateway.get_contract_by_symbol(req.symbol)
+            if contract is None or req.symbol not in api.ticks:
+                return
+            if public is None:
+                name = contract.name.lower()
+                channels = [f"{name}@ticker", f"{name}@bookTicker"]
+                if api.kline_stream:
+                    channels.append(f"{name}@kline_1m")
+                groups = [(api, channels, api.new_channels)]
+            else:
+                groups = [(api, api.get_market_channels(contract), api.new_market_channels),
+                          (public, api.get_public_channels(contract), api.new_public_channels)]
+            for connection, channels, pending in groups:
+                socket = getattr(getattr(connection, "wsapp", None), "sock", None)
+                if socket and socket.connected:
+                    api.reqid += 1
+                    try:
+                        connection.send_packet({"method": "UNSUBSCRIBE", "params": channels, "id": api.reqid})
+                    except WebSocketConnectionClosedException:
+                        # A closed socket has no upstream subscription to release.
+                        pass
+                pending[:] = [channel for channel in pending if channel not in channels]
+            api.ticks.pop(req.symbol)
+
+    gateway.unsubscribe = unsubscribe
 
 
 def gateway_class(kind):
@@ -311,6 +374,7 @@ def instrument(gateway, kind, status, policy, collision_check, position_complete
 
         after(api, "error", ib_error)
     elif kind.startswith("binance"):
+        add_binance_market_unsubscribe(gateway)
         rest = gateway.rest_api
         if kind == "binance_portfolio":
             update(

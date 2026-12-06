@@ -449,6 +449,7 @@ class BinancePortfolioGateway(BinanceLinearGateway):
         self.rest_api = PortfolioRestApi(self)
         self.user_api = PortfolioUserApi(self)
         self.last_poll = 0
+        self.last_explicit_trade_track = float("-inf")
         self.closing = False
         self.stream_connected = False
         self.hedged = None
@@ -561,9 +562,16 @@ class BinancePortfolioGateway(BinanceLinearGateway):
     def track_trade_history(self, contract):
         with self.record_lock:
             tracked = self.records.setdefault("tracked_trade_symbols", [])
-            if contract.name not in tracked:
-                tracked.append(contract.name)
-                self.persist_records()
+            if contract.name in self.tracked_trade_symbols():
+                return
+            if len(tracked) >= 16:
+                raise RuntimeError("TRADE_HISTORY_TRACK_LIMIT")
+            now = time.monotonic()
+            if now - self.last_explicit_trade_track < 5:
+                raise RuntimeError("TRADE_HISTORY_TRACK_RATE_LIMIT")
+            tracked.append(contract.name)
+            self.persist_records()
+            self.last_explicit_trade_track = now
             cursor = self.records["cursors"].get(contract.name)
         self.rest_api.query_trades(contract.name, cursor + 1 if cursor is not None else None)
 

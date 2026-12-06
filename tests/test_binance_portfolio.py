@@ -473,7 +473,7 @@ def test_trade_history_explicit_track_empty_failure_and_server_id(gateway):
     queued.on_failed(429, queued)
     assert gateway.trade_history_status()[0][contract.vt_symbol]["state"] == "failed"
     gateway.rest_api.pending.clear()
-    gateway.track_trade_history(contract)
+    gateway.rest_api.query_trades(contract.name)
     queued = gateway.rest_api.queue.get_nowait()
     gateway.rest_api.on_trades([], queued)
     assert gateway.trade_history_status()[0][contract.vt_symbol]["state"] == "synchronized_empty"

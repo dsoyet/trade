@@ -62,7 +62,11 @@ finally:
         client.join()
 ```
 
-查询未跟踪的 Portfolio 合约时可先调用 `client.track_trade_history(gateway, vt_symbol)`，然后轮询状态。它会持久化跟踪范围；现有 `get_tick(vt_symbol)` 和 `get_gateway_snapshot(gateway)` 保持可用。当前没有统一的 Gateway 级取消订阅 RPC，`get_market_data_state` 会公开这一能力限制。Binance 行情使用原生订阅去重和 WebSocket 重连恢复。
+查询未跟踪的 Portfolio 合约时可先调用 `client.track_trade_history(gateway, vt_symbol)`，然后轮询状态。它会持久化跟踪范围。每个 Portfolio Gateway 最多显式新增 16 个合约，相邻新增请求至少间隔 5 秒。已有成交、委托和游标所确定的范围继续对账。
+
+自动查询应调用 `acquire_market_data(gateway, vt_symbol)`，取得 `lease_id` 后读取 `get_market_data_state`，并调用 `release_market_data(lease_id)`。相同合约的并发租约共享一个上游订阅。默认每个 Gateway 16 个受管理合约，全局 128 个租约，未释放租约 30 秒后到期。`market_data` 配置可调整 `max_symbols_per_gateway`、`max_leases` 和 `idle_seconds`。
+
+Binance 现货和 USD-M 使用 vn.py 的订阅和重连逻辑，最后一个租约释放时请求上游取消，并从重连清单移除。`release_requested` 代表已处理本地释放及向活动连接发送取消请求，不等待交易所确认。其他 Gateway 优先使用其原生 `unsubscribe`。不提供上游取消的 Gateway 默认拒绝临时自动订阅。受信客户端若显式使用第三个参数 `False`，可获取受限租约，释放结果为 `retained_unsupported`，仍计入该 Gateway 的合约上限。旧 `subscribe` 继续供长驻 RPC 客户端使用，并保持固定订阅直至进程退出。
 
 Portfolio K 线接受带时区的半开区间 `[start, end)`，按开盘时间升序返回 UTC `BarData`。支持 `Interval.MINUTE`、`Interval.HOUR` 和 `Interval.DAILY`，每页最多 1,000 根，每次最多覆盖 8,000 根，分页请求共享 5 秒预算。空结果为 `[]`，不支持的周期、时间参数错误、上游失败和超时分别报告。其他 Gateway 继续使用各自原生的历史查询能力。沿用 vn.py 基类空实现的 Gateway（如 CTP）通过 RPC 明确返回 `HISTORY_UNSUPPORTED`。
 
@@ -71,7 +75,7 @@ Portfolio 成交首次覆盖跟踪合约的近 24 小时，后续按持久化游
 ## Phase 2 MCP 接入
 
 - `get_bars` 已调用原生 `query_history`。Trading Server 更新后可复用现有调用。后续可将新错误码映射为明确的客户端提示，并提示大窗口分段请求。
-- `get_tick` 只读 OMS 缓存。目前线上只读 MCP 禁用了订阅。可从受信任的 RPC 客户端预先订阅。若以后开放 MCP 动态订阅，可由现有订阅工具显式请求，并用 `get_market_data_state` 展示状态。
+- 新版 `get_tick` 可通过受限租约按需订阅，读取后释放。仍可从受信任的 RPC 客户端维护长驻订阅。
 - `get_trades` 继续兼容网关汇总初始化标记。若要准确展示指定合约的覆盖范围与失败原因，可以同时查询 `get_trade_history_status(gateway, vt_symbol)`。
 
 ## 验证记录
