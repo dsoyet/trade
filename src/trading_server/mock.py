@@ -1,0 +1,97 @@
+"""Explicit test gateway, no broker/network access and no real account keys."""
+
+from datetime import datetime, timezone
+
+from vnpy.trader.gateway import BaseGateway
+from vnpy.trader.constant import Exchange, Product, Direction, Status
+from vnpy.trader.object import (
+    AccountData,
+    ContractData,
+    PositionData,
+    TickData,
+    TradeData,
+)
+
+
+class MockGateway(BaseGateway):
+    default_name = "MOCK"
+    default_setting = {}
+    exchanges = [Exchange.LOCAL]
+
+    def __init__(self, event_engine, gateway_name):
+        super().__init__(event_engine, gateway_name)
+        self.subscriptions = []
+        self.requests = []
+        self.cancels = []
+
+    def connect(self, setting):
+        if setting.get("fail"):
+            raise RuntimeError("MOCK_CONNECTION_FAILURE")
+        self.on_account(
+            AccountData(accountid="USD", balance=10000, gateway_name=self.gateway_name)
+        )
+        symbol = setting.get("symbol", self.gateway_name + "_SYMBOL")
+        self.on_contract(
+            ContractData(
+                symbol=symbol,
+                exchange=Exchange.LOCAL,
+                name=symbol,
+                product=Product.FUTURES,
+                size=10,
+                pricetick=1,
+                gateway_name=self.gateway_name,
+            )
+        )
+        if not setting.get("empty"):
+            self.on_position(
+                PositionData(
+                    symbol=symbol,
+                    exchange=Exchange.LOCAL,
+                    direction=Direction.LONG,
+                    volume=1,
+                    gateway_name=self.gateway_name,
+                )
+            )
+
+    def subscribe(self, req):
+        self.subscriptions.append(req)
+        self.on_tick(
+            TickData(
+                symbol=req.symbol,
+                exchange=req.exchange,
+                datetime=datetime.now(timezone.utc),
+                last_price=100,
+                gateway_name=self.gateway_name,
+            )
+        )
+
+    def send_order(self, req):
+        self.requests.append(req)
+        order = req.create_order_data("same.id", self.gateway_name)
+        order.status = Status.ALLTRADED
+        self.on_order(order)
+        self.on_trade(
+            TradeData(
+                symbol=req.symbol,
+                exchange=req.exchange,
+                orderid="same.id",
+                tradeid="same.id",
+                direction=req.direction,
+                volume=req.volume,
+                price=req.price,
+                gateway_name=self.gateway_name,
+            )
+        )
+        return order.vt_orderid
+
+    def cancel_order(self, req):
+        self.cancels.append(req)
+
+    def query_account(self):
+        pass
+
+    def query_position(self):
+        pass
+
+    def close(self):
+        pass

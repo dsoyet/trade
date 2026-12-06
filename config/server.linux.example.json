@@ -1,0 +1,14 @@
+{
+  "mode": "headless",
+  "runtime": "../runtime/server",
+  "allow_connections": false,
+  "allow_trading": false,
+  "trusted_network": false,
+  "logging": {"level": "INFO", "console": false},
+  "rpc": {"rep": "tcp://127.0.0.1:4101", "pub": "tcp://127.0.0.1:4102"},
+  "gateways": [
+    {"name": "BINANCE_SPOT_LIVE", "kind": "binance_spot", "enabled": true, "auto_connect": false, "setting_file": "../secrets/binance.json"},
+    {"name": "BINANCE_PORTFOLIO_LIVE", "kind": "binance_portfolio", "enabled": true, "auto_connect": false, "enable_trading": false, "setting_file": "../secrets/binance.json"},
+    {"name": "IB_LIVE", "kind": "ib", "enabled": true, "auto_connect": false, "setting_file": "../secrets/ib.json"}
+  ]
+}

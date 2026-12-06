@@ -1,0 +1,7 @@
+# trading-server
+
+- 复用 vn.py 的 MainEngine、EventEngine、OMS、Gateway 和 RpcService。GUI 和无界面服务共用 Runtime 和进程锁。
+- 先初始化独立运行目录，再导入 vn.py。保留 RPC 的网关归属、完整委托及成交 ID，以及初始化状态。空缓存可能表示查询尚未完成。
+- 默认禁止连接和交易。自动化测试使用模拟网关、回调替身和离线检查。真实登录、报单和撤单要求本次任务明确授权。
+- 凭据、真实订单、运行状态和内部部署信息放在本地忽略目录。提交前检查代码、示例、文档与构建产物，参见 [凭据保管](docs/SECRETS.md)。
+- 使用 `uv sync --locked --all-extras` 准备完整开发环境，使用 `uv run --no-sync pytest` 和 `uv run --no-sync ruff check src tests` 做离线验证。服务按角色安装网关。

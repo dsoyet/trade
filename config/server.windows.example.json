@@ -1,0 +1,24 @@
+{
+  "mode": "headless",
+  "runtime": "../runtime/server",
+  "allow_connections": false,
+  "allow_trading": false,
+  "trusted_network": false,
+  "logging": {
+    "level": "INFO",
+    "console": false
+  },
+  "rpc": {
+    "rep": "tcp://127.0.0.1:4101",
+    "pub": "tcp://127.0.0.1:4102"
+  },
+  "gateways": [
+    {
+      "name": "CTP_LIVE",
+      "kind": "ctp",
+      "enabled": true,
+      "auto_connect": false,
+      "setting_file": "../secrets/ctp.json"
+    }
+  ]
+}

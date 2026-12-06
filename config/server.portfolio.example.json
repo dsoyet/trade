@@ -1,0 +1,13 @@
+{
+  "mode": "headless",
+  "runtime": "../runtime/portfolio",
+  "allow_connections": false,
+  "allow_trading": false,
+  "rpc": {"rep": "tcp://127.0.0.1:4101", "pub": "tcp://127.0.0.1:4102"},
+  "logging": {"console": false, "level": "INFO"},
+  "gateways": [{
+    "name": "BINANCE_PORTFOLIO_LIVE", "kind": "binance_portfolio",
+    "enabled": true, "auto_connect": false, "enable_trading": false,
+    "setting_file": "../secrets/binance.json"
+  }]
+}
