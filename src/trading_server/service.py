@@ -143,6 +143,7 @@ class Runtime:
                     self.policy,
                     self.check_contract,
                     self.position_complete,
+                    ib_market_contracts=entry.get("ib_market_contracts", ()),
                 )
             self.main.event_engine.register(
                 "eCentralPositionsEnd", self.on_positions_end

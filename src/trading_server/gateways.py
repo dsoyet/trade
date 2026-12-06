@@ -153,7 +153,7 @@ def before(obj, method, callback):
     setattr(obj, method, observed)
 
 
-def instrument(gateway, kind, status, policy, collision_check, position_complete):
+def instrument(gateway, kind, status, policy, collision_check, position_complete, *, ib_market_contracts=()):
     name = gateway.gateway_name
     binance_local_zone = get_localzone() if kind.startswith("binance") else None
 
@@ -315,7 +315,26 @@ def instrument(gateway, kind, status, policy, collision_check, position_complete
             ),
         )
     elif kind == "ib":
+        from vnpy.trader.constant import Exchange
+        from vnpy_ib.ib_gateway import generate_ib_contract
+
         api = gateway.api
+        contracts = []
+        for vt_symbol in ib_market_contracts:
+            symbol, exchange = vt_symbol.rsplit(".", 1)
+            contract = generate_ib_contract(symbol, Exchange(exchange))
+            if contract is None:
+                raise ValueError(f"Invalid IB market contract: {vt_symbol}")
+            contracts.append((symbol, contract))
+
+        def unsubscribe(req):
+            api.unsubscribe(req)
+            # A subsequent subscription must cancel the new request ID.
+            for reqid, tick in tuple(api.ticks.items()):
+                if tick.vt_symbol == req.vt_symbol:
+                    api.ticks.pop(reqid, None)
+
+        gateway.unsubscribe = unsubscribe
         for method in ("updateAccountValue", "updatePortfolio", "accountDownloadEnd"):
             before(api, method, lambda p: p.get("accountName") == api.account)
         before(
@@ -346,6 +365,11 @@ def instrument(gateway, kind, status, policy, collision_check, position_complete
             filt = ExecutionFilter()
             filt.acctCode = api.account
             api.client.reqExecutions(900001, filt)
+            for symbol, contract in contracts:
+                api.reqid += 1
+                if "-" in symbol:
+                    api.reqid_symbol_map[api.reqid] = symbol
+                api.client.reqContractDetails(api.reqid, contract)
 
         after(api, "nextValidId", authenticated)
         for callback, flag in [
