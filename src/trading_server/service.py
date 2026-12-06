@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import RLock
+from time import monotonic
 from copy import copy
 
 from filelock import FileLock
@@ -13,6 +14,7 @@ from .config import settings
 from .market_leases import MarketLeases
 from .safety import Policy
 from .status import Status
+from .time_semantics import rpc_record
 
 
 class Runtime:
@@ -178,7 +180,7 @@ class Runtime:
         key = tick.gateway_name, tick.vt_symbol
         with self.mutex:
             if key in self.market_subscriptions:
-                self.market_receipts[key] = datetime.now(timezone.utc)
+                self.market_receipts[key] = (datetime.now(timezone.utc), monotonic())
 
     def market_data_state(self, gateway_name, vt_symbol, stale_after_seconds):
         row = self.status.snapshot()[gateway_name]
@@ -190,7 +192,7 @@ class Runtime:
         if tick is not None and tick.gateway_name != gateway_name:
             tick = None
             received = None
-        age = (datetime.now(timezone.utc) - received).total_seconds() if received else None
+        age = max(0.0, monotonic() - received[1]) if received else None
         gateway = self.main.gateways.get(gateway_name)
         can_release = callable(getattr(gateway, "unsubscribe", None))
         if not row["network"] or not row["market_data_connected"] or row["state"] in {"DISABLED", "DISCONNECTED", "STOPPED"}:
@@ -205,13 +207,13 @@ class Runtime:
             "gateway": gateway_name,
             "vt_symbol": vt_symbol,
             "requested_at": subscribed.isoformat() if subscribed else None,
-            "received_at": received.isoformat() if received else None,
+            "received_at": received[0].isoformat() if received else None,
             "age_seconds": age,
             "queried_at": datetime.now(timezone.utc).isoformat(),
             "stale_after_seconds": stale_after_seconds,
             "unsubscribe_supported": can_release,
             "unsubscribe_reason": None if can_release else "NO_GATEWAY_LEVEL_UNSUBSCRIBE_RPC",
-            "tick": copy(tick),
+            "tick": rpc_record(tick),
         }
 
     def position_complete(self, name, seen):

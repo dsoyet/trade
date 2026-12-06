@@ -7,8 +7,10 @@ from functools import wraps
 from copy import copy
 from datetime import datetime, timezone
 from importlib import import_module
+from tzlocal import get_localzone
 
 from .safety import protect
+from .time_semantics import utc_time
 
 
 def defer_disconnected_subscriptions(api):
@@ -153,6 +155,7 @@ def before(obj, method, callback):
 
 def instrument(gateway, kind, status, policy, collision_check, position_complete):
     name = gateway.gateway_name
+    binance_local_zone = get_localzone() if kind.startswith("binance") else None
 
     def update(**values):
         status.update(name, **values)
@@ -181,6 +184,10 @@ def instrument(gateway, kind, status, policy, collision_check, position_complete
             data = copy(data)
             data.source_market = kind
             data.source_account = getattr(gateway, "source_account", None)
+            if event_method == "on_tick" and binance_local_zone is not None:
+                data._rpc_localtime_utc = utc_time(
+                    data.localtime, binance_local_zone, observed_at=datetime.now(timezone.utc)
+                )
             if kind.startswith("binance") and hasattr(data, "accountid"):
                 data.source_currency = getattr(data, "quote_currency", data.accountid)
             elif kind == "ib" and hasattr(data, "accountid"):

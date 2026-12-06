@@ -4,12 +4,15 @@ from copy import copy, deepcopy
 from concurrent.futures import Future
 from math import isfinite
 from threading import Timer
+from tzlocal import get_localzone
 
 from vnpy.event import Event
 from vnpy_rpcservice.rpc_service import RpcServiceApp
 from vnpy_rpcservice.rpc_service.engine import RpcEngine
 from vnpy.trader.event import EVENT_TIMER
 from vnpy.trader.gateway import BaseGateway
+
+from .time_semantics import rpc_record
 
 CONTROL_EVENT = "eCentralRead"
 TABLES = (
@@ -34,17 +37,24 @@ class CentralRpcEngine(RpcEngine):
     def init_server(self):
         super().init_server()
         self.sequence = 0
+        self.local_zone = get_localzone()
         self.event_engine.register(CONTROL_EVENT, self.on_read)
         for name in TABLES:
             getter = "get_all_" + name
 
             def read(getter=getter):
                 return self.read_on_event_thread(
-                    lambda: deepcopy(getattr(self.main_engine, getter)())
+                    lambda: deepcopy([rpc_record(item) for item in getattr(self.main_engine, getter)()])
                 )
 
             read.__name__ = getter
             self.server.register(read)
+        for getter in ("get_tick", "get_order", "get_trade"):
+            def read_record(*args, get=getattr(self.main_engine, getter), **kwargs):
+                return self.read_on_event_thread(lambda: rpc_record(get(*args, **kwargs)))
+
+            read_record.__name__ = getter
+            self.server.register(read_record)
         self.server.register(self.get_gateway_snapshot)
         self.server.register(self.get_server_status)
         self.server.register(self.get_market_data_state)
@@ -103,7 +113,7 @@ class CentralRpcEngine(RpcEngine):
                 **{
                     name: deepcopy(
                         [
-                            v
+                            rpc_record(v)
                             for v in getattr(self.main_engine, "get_all_" + name)()
                             if v.gateway_name == gateway_name
                         ]
@@ -123,7 +133,8 @@ class CentralRpcEngine(RpcEngine):
             raise ValueError("UNKNOWN_OR_DISABLED_GATEWAY")
         if type(gateway).query_history is BaseGateway.query_history:
             raise NotImplementedError("HISTORY_UNSUPPORTED")
-        return self.main_engine.query_history(req, gateway_name)
+        bars = self.main_engine.query_history(req, gateway_name)
+        return [rpc_record(bar) for bar in bars] if bars is not None else None
 
     def get_market_data_state(self, gateway_name, vt_symbol, stale_after_seconds=60):
         runtime = self.main_engine.runtime
@@ -222,6 +233,7 @@ class CentralRpcEngine(RpcEngine):
         ):
             return
         outgoing = copy(event)
+        outgoing.data = rpc_record(event.data, self.local_zone)
         self.sequence += 1
         outgoing.central_sequence = self.sequence
         outgoing.central_instance = self.main_engine.runtime.instance_id

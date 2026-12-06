@@ -1,5 +1,13 @@
 # 行情与成交查询
 
+## 时间规范
+
+`TickData.datetime` 是行情事件时刻。`TickData.localtime` 是 Gateway 产生 Tick 时的本机时钟读数。`market_state.received_at` 由 Trading Server 的事件处理器记录，`requested_at` 和 `queried_at` 分别是订阅和查询时刻。`last_tick` 是 Gateway 最近发出 Tick 的时刻。各自记录的位置不同，允许存在网络和事件队列延迟。
+
+保留 vn.py Gateway 和 OMS 中的原生对象。RPC 查询和事件发布使用副本，把明确来源的时间转换为 UTC。Binance 现货及 USD-M 使用进程的 IANA 时区解释刚生成的本机时间，遇到夏令时回拨歧义时以同时记录的 UTC 时刻消歧。来源不明或无法消歧的时间返回空值，例如从 IB `orderRef` 恢复的无时区委托时间。Windows 可以使用本机时区，Linux 推荐 UTC，应用也支持使用其他系统时区。
+
+K 线区间沿用请求的真实时刻，按 UTC 开盘时间排序。Portfolio 成交时间和 `coverage_start_ms` 使用 Unix 毫秒，游标是交易所成交 ID。`recorded_at`、各类 `*_at` 和 `last_success_at` 是带偏移的 UTC 时间字符串。`age_seconds`、租约 TTL、对账间隔和等待预算以单调时钟计算。确认时间字段或时区来源发生变化后，再制定单独的数据迁移方案。
+
 ## OVH 排查结果
 
 | 现象 | 根因和修改 |

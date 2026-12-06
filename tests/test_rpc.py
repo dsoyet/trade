@@ -3,6 +3,7 @@ import os
 import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
+from time import monotonic
 
 import pytest
 
@@ -75,7 +76,8 @@ def test_rpc_reports_native_tick_freshness_and_legacy_query(runtime):
         assert state["tick"].last_price == client.get_tick(vt_symbol).last_price == 100
         assert state["unsubscribe_reason"] == "NO_GATEWAY_LEVEL_UNSUBSCRIBE_RPC"
         with runtime.mutex:
-            runtime.market_receipts[(name, vt_symbol)] = datetime.now(timezone.utc) - timedelta(minutes=2)
+            # UTC wall-clock correction must not make a two-minute-old tick fresh.
+            runtime.market_receipts[(name, vt_symbol)] = (datetime.now(timezone.utc) + timedelta(hours=1), monotonic() - 120)
         assert client.get_market_data_state(name, vt_symbol)["state"] == "stale"
         runtime.status.disconnected(name)
         assert client.get_market_data_state(name, vt_symbol)["state"] == "disconnected"

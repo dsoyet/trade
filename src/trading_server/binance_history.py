@@ -10,6 +10,7 @@ from vnpy_binance.linear_gateway import (
     TIMEDELTA_MAP,
     generate_datetime,
 )
+from .time_semantics import epoch_millis
 
 
 PAGE_SIZE = 1000
@@ -29,9 +30,9 @@ def query_klines(req, gateway, client):
         raise ValueError("HISTORY_RANGE_REQUIRES_ORDERED_TIMEZONE_AWARE_TIMES")
     step = int(TIMEDELTA_MAP[req.interval].total_seconds() * 1000)
     # Integer candle timestamps must be inside the caller's half-open range.
-    cursor = -(-int(req.start.timestamp() * 1_000_000) // 1000)
-    end_ms = -(-int(min(end, now).timestamp() * 1_000_000) // 1000)
-    now_ms = int(now.timestamp() * 1000)
+    cursor = epoch_millis(req.start, round_up=True)
+    end_ms = epoch_millis(min(end, now), round_up=True)
+    now_ms = epoch_millis(now)
     if end_ms - cursor > step * MAX_BARS:
         raise ValueError("HISTORY_RANGE_TOO_LARGE")
     deadline = monotonic() + QUERY_BUDGET_SECONDS
