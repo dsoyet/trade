@@ -38,7 +38,7 @@ def public_value(value):
 def snapshot_record(record, table):
     fields_by_name = {field.name for field in fields(record)} - {"extra"}
     keys = fields_by_name | {
-        TABLES[table][1], "vt_symbol", "source_account", "source_market", "source_currency",
+        TABLES[table][1], "vt_symbol", "source_account", "source_market", "source_currency", "available",
     }
     row = {key: public_value(getattr(record, key)) for key in keys if hasattr(record, key)}
     if isinstance(getattr(record, "extra", None), dict):
@@ -132,7 +132,7 @@ class SnapshotStore:
                 return
             identity = TABLES[table][1]
             rows = {row[identity]: row for row in previous["items"]}
-            if table == "positions" and not record.get("volume"):
+            if table == "positions" and not float(record.get("volume") or 0):
                 rows.pop(record[identity], None)
             else:
                 rows[record[identity]] = record
