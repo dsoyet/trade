@@ -156,3 +156,57 @@ def test_ctp_matches_request_and_only_accepts_successful_final_fragment(tmp_path
         assert runtime.snapshots.view(name, "positions")["state"] == "cached"
     finally:
         runtime.close()
+
+
+def test_portfolio_deduplicated_read_keeps_the_accepted_callback(tmp_path, monkeypatch):
+    from trading_server.binance_portfolio import RestApi
+
+    requested = []
+
+    def queue(self, method, path, *args, **kwargs):
+        request = SimpleNamespace(path=path, callback=kwargs["callback"])
+        requested.append(request)
+        return request
+
+    monkeypatch.setattr(RestApi, "add_request", queue)
+    cfg = configuration(tmp_path, count=3, native=True)
+    cfg["gateways"][2].update(name="PORTFOLIO", kind="binance_portfolio")
+    runtime = Runtime(cfg)
+    try:
+        rest = runtime.main.gateways["PORTFOLIO"].rest_api
+        rest.query_account()
+        rest.query_account()
+        rest.query_position()
+        assert len(requested) == 2
+        payload = dict(accountEquity=20, totalAvailableBalance=12, actualEquity=20,
+                       accountInitialMargin=1, accountMaintMargin=1, accountStatus="NORMAL")
+        requested[0].callback(payload, requested[0])
+        requested[1].callback([], requested[1])
+        wait_for(lambda: all(runtime.snapshots.view("PORTFOLIO", table)["snapshot_at"]
+                             for table in ("accounts", "positions")))
+        account = runtime.snapshots.view("PORTFOLIO", "accounts")
+        assert account["items"][0]["available"] == 12
+        assert runtime.snapshots.view("PORTFOLIO", "positions")["items"] == []
+    finally:
+        runtime.close()
+
+
+def test_ib_uses_matching_account_download_as_completion(tmp_path, monkeypatch):
+    cfg = configuration(tmp_path, count=4, native=True)
+    runtime = Runtime(cfg)
+    try:
+        gateway = runtime.main.gateways["IB_LIVE"]
+        api = gateway.api
+        api.account = gateway.source_account = "TEST123"
+        for method in ("reqPositions", "reqOpenOrders", "reqExecutions"):
+            monkeypatch.setattr(api.client, method, lambda *args: None)
+        api.nextValidId(1)
+        api.updateAccountValue("NetLiquidation", "100", "USD", api.account)
+        api.accountDownloadEnd("OTHER")
+        assert runtime.snapshots.view("IB_LIVE", "accounts")["state"] == "unavailable"
+        api.accountDownloadEnd(api.account)
+        wait_for(lambda: runtime.snapshots.view("IB_LIVE", "accounts")["snapshot_at"])
+        assert runtime.snapshots.view("IB_LIVE", "accounts")["record_count"] == 1
+        assert runtime.snapshots.view("IB_LIVE", "positions")["record_count"] == 0
+    finally:
+        runtime.close()

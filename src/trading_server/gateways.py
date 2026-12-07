@@ -598,11 +598,16 @@ def instrument(gateway, kind, status, policy, collision_check, position_complete
 
         request = rest.add_request
         request_signature = inspect.signature(request)
+        request_lock = RLock()
+        extra_kwargs = next((parameter.name for parameter in request_signature.parameters.values()
+                             if parameter.kind == inspect.Parameter.VAR_KEYWORD), None)
 
         @wraps(request)
         def snapshot_request(*args, **kwargs):
             bound = request_signature.bind(*args, **kwargs)
-            callback = bound.arguments.get("callback")
+            target = (bound.arguments if "callback" in request_signature.parameters
+                      else bound.arguments.get(extra_kwargs, {}))
+            callback = target.get("callback")
             callback_name = getattr(callback, "__name__", "")
             if callback_name == "on_query_account":
                 tables = ("accounts", "positions") if kind == "binance_spot" else ("accounts",)
@@ -610,10 +615,15 @@ def instrument(gateway, kind, status, policy, collision_check, position_complete
                 tables = ("positions",)
             else:
                 return request(*args, **kwargs)
-            tokens = {table: snapshots.begin(name, table) for table in tables}
+            tokens = {}
 
             def receive(data, req):
-                if not all(snapshots.is_current(name, table, token) for table, token in tokens.items()):
+                # The vendor dispatches asynchronously. Wait until enqueue
+                # has confirmed this request was accepted rather than deduplicated.
+                with request_lock:
+                    active = bool(tokens)
+                if not active or not all(snapshots.is_current(name, table, token)
+                                         for table, token in tokens.items()):
                     return
                 rows = {table: {} for table in tables}
                 collector.snapshot_rows = rows
@@ -630,8 +640,12 @@ def instrument(gateway, kind, status, policy, collision_check, position_complete
                 finally:
                     collector.snapshot_rows = None
 
-            bound.arguments["callback"] = receive
-            return request(*bound.args, **bound.kwargs)
+            target["callback"] = receive
+            with request_lock:
+                accepted = request(*bound.args, **bound.kwargs)
+                if accepted is not None:
+                    tokens.update({table: snapshots.begin(name, table) for table in tables})
+            return accepted
 
         rest.add_request = snapshot_request
 
