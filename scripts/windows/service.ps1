@@ -128,7 +128,13 @@ function Prepare-Release {
             Invoke-Native $uv @('sync','--project',$source,'--python',$pythonVersion,'--locked','--no-dev','--extra','ctp','--no-install-project','--no-build') | Out-Null
         }
     }
-    $versions = Invoke-Native $python @('-c',"import json, platform, importlib.metadata as m; from vnpy_ctp import CtpGateway; print(json.dumps(dict(python=platform.python_version(),vnpy=m.version('vnpy'),ctp=m.version('vnpy-ctp'))))")
+    New-Item -ItemType Directory -Path (Join-Path $data '.vntrader') -Force | Out-Null
+    Push-Location -LiteralPath $data
+    try {
+        $versions = Invoke-Native $python @('-c',"import json, platform, importlib.metadata as m; from vnpy_ctp import CtpGateway; print(json.dumps(dict(python=platform.python_version(),vnpy=m.version('vnpy'),ctp=m.version('vnpy-ctp'))))")
+    } finally {
+        Pop-Location
+    }
     New-Item -ItemType File -Path (Join-Path $venv '.ready') -Force | Out-Null
     $versions | ConvertFrom-Json
 }
@@ -283,6 +289,8 @@ try {
         $record = [ordered]@{node=$plan.node;revision=$Revision;versions=$plan.versions;config_version=$plan.config_version;listen=$plan.listen;peer=$plan.peer;deployed_at=[DateTime]::UtcNow.ToString('o');service='Running';result='success'}
         Write-JsonFile $current $record
         Write-JsonFile (Join-Path $deployment 'last-attempt.json') $record
+        $management = Join-Path (Join-Path $releases $Revision) 'scripts\windows\service.ps1'
+        Copy-Item -LiteralPath $management -Destination (Join-Path $scripts 'service.ps1') -Force
         $evidence | ConvertTo-Json -Depth 8
     } catch {
         Write-JsonFile (Join-Path $deployment 'last-attempt.json') @{revision=$Revision;deployed_at=[DateTime]::UtcNow.ToString('o');result='failed'}
