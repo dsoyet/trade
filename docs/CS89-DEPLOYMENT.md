@@ -25,4 +25,4 @@ CS89 使用与 OVH 同源的 Trading Server。服务 `TradingServer` 以虚拟�
 .\service.ps1 -Action rollback
 ```
 
-更新使用 `-Action update` 并明确指定 Git SHA 和目标网络参数。未提供新密文时继续使用现有凭据。版本切换保留 data、logs 和加密设置，首次部署之前没有可回滚的版本。服务状态与 RPC 就绪不代表柜台已登录，实际柜台状态请检查验证命令的 Gateway 字段。日常运维避免在日志和终端显示账户配置。
+更新使用 `-Action update` 并明确指定 Git SHA 和目标网络参数。受限网络可用 `-WheelHouse` 指定提前下载的 Windows x64、Python 3.13 wheel 目录。脚本从该 Git SHA 的 `uv.lock` 导出依赖并要求所有包通过哈希检查。未提供新密文时继续使用现有凭据。版本切换保留 data、logs 和加密设置，首次部署之前没有可回滚的版本。服务状态与 RPC 就绪不代表柜台已登录，实际柜台状态请检查验证命令的 Gateway 字段。日常运维避免在日志和终端显示账户配置。

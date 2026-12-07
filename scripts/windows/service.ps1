@@ -5,6 +5,7 @@ param(
     [string]$Action,
     [ValidatePattern('^[0-9a-f]{40}$')][string]$Revision,
     [string]$EncryptedSettings,
+    [string]$WheelHouse,
     [string]$ProjectGitConfig,
     [string]$ListenAddress = '127.0.0.1',
     [string]$AllowedPeer,
@@ -91,8 +92,11 @@ function Prepare-Release {
     $source = Join-Path $releases $Revision
     $venv = Join-Path $runtime $Revision
     if (!(Test-Path -LiteralPath (Join-Path $source 'pyproject.toml'))) {
-        if (!(Test-Path -LiteralPath $repo)) { Invoke-Native $git @('init','--bare',$repo) | Out-Null }
-        Invoke-Native $git @('-C',$repo,'fetch','--no-tags','--depth=1',$gitUrl,$Revision) | Out-Null
+        if (!(Test-Path -LiteralPath $repo)) { Invoke-Native $git @('init','--bare','--initial-branch=main',$repo) | Out-Null }
+        $remotes = @(Invoke-Native $git @('-C',$repo,'remote'))
+        if ('origin' -notin $remotes) { Invoke-Native $git @('-C',$repo,'remote','add','origin',$gitUrl) | Out-Null }
+        if ((Invoke-Native $git @('-C',$repo,'remote','get-url','origin')) -ne $gitUrl) { throw 'Unexpected deployment remote' }
+        Invoke-Native $git @('-C',$repo,'fetch','--no-tags','--depth=1','origin',$Revision) | Out-Null
         $resolved = Invoke-Native $git @('-C',$repo,'rev-parse','FETCH_HEAD')
         if ($resolved -ne $Revision) { throw 'Fetched source does not match the requested revision' }
         $archive = Join-Path $deployment "$Revision.tar"
@@ -111,8 +115,18 @@ function Prepare-Release {
     $env:UV_PROJECT_ENVIRONMENT = $venv
     $python = Join-Path $venv 'Scripts\python.exe'
     if (!(Test-Path -LiteralPath (Join-Path $venv '.ready'))) {
-        Invoke-Native $uv @('python','install',$pythonVersion) | Out-Null
-        Invoke-Native $uv @('sync','--project',$source,'--python',$pythonVersion,'--locked','--no-dev','--extra','ctp','--no-install-project','--no-build') | Out-Null
+        Invoke-Native $uv @('python','install','--no-bin','--no-registry',$pythonVersion) | Out-Null
+        if ($WheelHouse) {
+            $req = Join-Path $deployment "$Revision.requirements.txt"
+            Invoke-Native $uv @('export','--project',$source,'--locked','--no-dev','--extra','ctp','--no-emit-project','--output-file',$req) | Out-Null
+            if (!(Test-Path -LiteralPath $python)) {
+                Invoke-Native $uv @('venv','--python',$pythonVersion,$venv) | Out-Null
+            }
+            Invoke-Native $uv @('pip','sync','--offline','--no-index','--no-build','--require-hashes',
+                                '--find-links',$WheelHouse,'--python',$python,$req) | Out-Null
+        } else {
+            Invoke-Native $uv @('sync','--project',$source,'--python',$pythonVersion,'--locked','--no-dev','--extra','ctp','--no-install-project','--no-build') | Out-Null
+        }
     }
     $versions = Invoke-Native $python @('-c','import json, platform, importlib.metadata as m; from vnpy_ctp import CtpGateway; print(json.dumps(dict(python=platform.python_version(),vnpy=m.version("vnpy"),ctp=m.version("vnpy-ctp"))))')
     New-Item -ItemType File -Path (Join-Path $venv '.ready') -Force | Out-Null
