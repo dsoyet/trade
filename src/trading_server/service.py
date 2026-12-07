@@ -55,7 +55,8 @@ class Runtime:
                 return True
 
             logger.add(
-                str(self.root / "server.log"),
+                str(Path(cfg["logging"]["directory"]) / "server.log"
+                    if cfg.get("logging", {}).get("directory") else self.root / "server.log"),
                 rotation="10 MB",
                 retention=5,
                 diagnose=False,
@@ -361,6 +362,7 @@ class Runtime:
                     "IB_ACCOUNT_REQUIRED",
                     "SETTING_FILE_REQUIRED",
                     "SETTING_ENVIRONMENT_MISSING",
+                    "SETTING_SOPS_DECRYPT_FAILED",
                 }
                 else type(exc).__name__
             )

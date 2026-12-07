@@ -2,6 +2,7 @@ import ipaddress
 import json
 import os
 import re
+import subprocess
 from pathlib import Path
 
 KINDS = {"ctp", "binance_spot", "binance_linear", "binance_portfolio", "ib", "mock"}
@@ -38,7 +39,7 @@ def load(path):
         names.add(name)
         if gateway["kind"] not in KINDS:
             raise ValueError("Unsupported gateway kind")
-        for key in ("enabled", "auto_connect", "enable_trading"):
+        for key in ("enabled", "auto_connect", "enable_trading", "setting_sops"):
             if type(gateway.get(key, False)) is not bool:
                 raise ValueError(f"{key} must be boolean")
     cfg["runtime"] = str(
@@ -58,7 +59,21 @@ def settings(cfg, gateway):
     if "${" in value or re.search(r"%\w+%", value):
         raise ValueError("SETTING_ENVIRONMENT_MISSING")
     path = (Path(cfg["_config_path"]).parent / value).resolve()
-    result = json.loads(path.read_text(encoding="utf-8-sig"))
+    if gateway.get("setting_sops"):
+        try:
+            data = subprocess.run(
+                [os.environ["SOPS_EXECUTABLE"], "decrypt", "--input-type", "json",
+                 "--output-type", "binary", str(path)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=30,
+                check=True,
+            ).stdout
+            result = json.loads(data.decode("utf-8-sig"))
+        except (KeyError, OSError, subprocess.SubprocessError, ValueError):
+            raise ValueError("SETTING_SOPS_DECRYPT_FAILED") from None
+    else:
+        result = json.loads(path.read_text(encoding="utf-8-sig"))
     if not isinstance(result, dict):
         raise ValueError("SETTING_FILE_MUST_BE_OBJECT")
     return result
