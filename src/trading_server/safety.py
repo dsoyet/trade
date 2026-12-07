@@ -28,6 +28,9 @@ class Policy:
                         "授权",
                         "用户",
                         "账户",
+                        "经纪商",
+                        "服务器",
+                        "产品名称",
                     )
                 ):
                     if isinstance(value, str) and len(value) >= 3:

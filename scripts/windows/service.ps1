@@ -136,12 +136,13 @@ function Prepare-Release {
 function Write-ServiceXml($Rev) {
     $source = Join-Path (Join-Path $releases $Rev) 'src'
     $python = Join-Path (Join-Path $runtime $Rev) 'Scripts\python.exe'
+    $stopScript = Join-Path (Join-Path $releases $Rev) 'scripts\windows\request-stop.py'
     $escaped = @{}
-    foreach ($name in 'data','logs','config','sops','key','source','python') {
+    foreach ($name in 'data','logs','config','sops','key','source','python','stopScript') {
         $escaped[$name] = [Security.SecurityElement]::Escape((Get-Variable $name -ValueOnly))
     }
     $argsRun = "-m trading_server.cli run --config &quot;$($escaped.config)&quot;"
-    $argsStop = "-m trading_server.cli stop --config &quot;$($escaped.config)&quot;"
+    $argsStop = "&quot;$($escaped.stopScript)&quot; &quot;$($escaped.data)&quot;"
     $text = @"
 <service>
   <id>TradingServer</id><name>TradingServer</name>

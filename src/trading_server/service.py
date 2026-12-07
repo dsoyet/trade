@@ -34,6 +34,8 @@ class Runtime:
         self.contract_owners = {}
         self.market_subscriptions = {}
         self.market_receipts = {}
+        self.status_logger = None
+        self.logged_states = {}
         self.status = Status(cfg["gateways"])
         self.policy = Policy(cfg.get("allow_trading", False))
         try:
@@ -44,6 +46,12 @@ class Runtime:
 
             utility.TRADER_DIR = self.root
             utility.TEMP_DIR = self.root / ".vntrader"
+            from vnpy.trader.setting import SETTINGS
+
+            log_directory = cfg.get("logging", {}).get("directory")
+            if log_directory:
+                SETTINGS["log.file"] = False
+                SETTINGS["log.console"] = False
             from vnpy.trader.engine import MainEngine
             from vnpy.trader.event import EVENT_TICK, EVENT_TIMER
             from vnpy.trader.logger import logger
@@ -55,8 +63,7 @@ class Runtime:
                 return True
 
             logger.add(
-                str(Path(cfg["logging"]["directory"]) / "server.log"
-                    if cfg.get("logging", {}).get("directory") else self.root / "server.log"),
+                str((Path(log_directory) if log_directory else self.root) / "server.log"),
                 rotation="10 MB",
                 retention=5,
                 diagnose=False,
@@ -64,6 +71,8 @@ class Runtime:
                 filter=redact,
                 level=cfg.get("logging", {}).get("level", "INFO"),
             )
+            if log_directory:
+                self.status_logger = logger
             if cfg.get("logging", {}).get("console"):
                 import sys
 
@@ -420,10 +429,21 @@ class Runtime:
         )
 
     def persist(self):
+        snapshot = self.snapshot()
+        if self.status_logger is not None:
+            for name, row in snapshot["gateways"].items():
+                state = (row["state"], row["market_data_connected"], row["account_initialized"],
+                         row["positions_initialized"])
+                if self.logged_states.get(name) != state:
+                    self.status_logger.info(
+                        "Gateway {} state={} market_data={} account_ready={} positions_ready={}",
+                        name, *state,
+                    )
+                    self.logged_states[name] = state
         path = self.root / "status.json"
         temporary = path.with_suffix(".tmp")
         temporary.write_text(
-            json.dumps(self.snapshot(), ensure_ascii=False, indent=2), encoding="utf-8"
+            json.dumps(snapshot, ensure_ascii=False, indent=2), encoding="utf-8"
         )
         temporary.replace(path)
 
