@@ -46,6 +46,11 @@ def load(path):
         (path.parent / cfg.get("runtime", "../runtime/server")).resolve()
     )
     cfg["_config_path"] = str(path)
+    if "oms_snapshot_path" in cfg:
+        value = cfg["oms_snapshot_path"]
+        if not isinstance(value, str) or not value:
+            raise ValueError("oms_snapshot_path requires a file path")
+        cfg["oms_snapshot_path"] = str((path.parent / value).resolve())
     if cfg.get("mode", "headless") not in ("headless", "gui"):
         raise ValueError("mode must be headless or gui")
     return cfg

@@ -28,6 +28,7 @@ class Status:
             )
             for g in gateways
         }
+        self.epochs = dict.fromkeys(self.rows, 0)
 
     def update(self, name, **values):
         with self.lock:
@@ -72,6 +73,14 @@ class Status:
                 elif row["network"]:
                     row["state"] = "NETWORK_CONNECTED"
             row["updated_at"] = datetime.now(timezone.utc).isoformat()
+            if row["state"] in {"DISCONNECTED", "WAITING_MANUAL", "AUTHENTICATION_FAILED", "STOPPED"} and (
+                previous_state != row["state"] or values.get("authenticated") is False
+            ) or values.get("state") == "CONNECTING":
+                self.epochs[name] += 1
+
+    def snapshot_evidence(self, name):
+        with self.lock:
+            return self.epochs[name], self.rows[name].copy()
 
     def connecting(self, name):
         with self.lock:

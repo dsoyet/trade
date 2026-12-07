@@ -11,6 +11,7 @@ from math import isfinite
 from tzlocal import get_localzone
 
 from .safety import protect
+from .snapshots import snapshot_record
 from .time_semantics import utc_time
 
 
@@ -166,7 +167,8 @@ def before(obj, method, callback):
     setattr(obj, method, observed)
 
 
-def instrument(gateway, kind, status, policy, collision_check, position_complete, *, ib_market_contracts=()):
+def instrument(gateway, kind, status, policy, collision_check, position_complete, *,
+               snapshots, ib_market_contracts=()):
     name = gateway.gateway_name
     binance_local_zone = get_localzone() if kind.startswith("binance") else None
 
@@ -183,6 +185,28 @@ def instrument(gateway, kind, status, policy, collision_check, position_complete
     log = gateway.write_log
     gateway.write_log = lambda message: log(policy.redact(message))
     collector = local()
+    capture_tables = {"on_account": ("accounts", "vt_accountid"),
+                      "on_position": ("positions", "vt_positionid")}
+    ib_batches = {}
+
+    def observe(method, data):
+        table, identity = capture_tables[method]
+        row = snapshot_record(data, table)
+        bucket = getattr(collector, "snapshot_rows", None)
+        if bucket is not None and table in bucket:
+            bucket[table][row[identity]] = row
+        elif kind == "ib" and table in ib_batches:
+            rows = ib_batches[table][1]
+            if rows is not None:
+                rows[row[identity]] = row
+        elif kind in {"ib", "binance_spot"}:
+            snapshots.delta(name, table, row)
+
+    def finish(table, token, rows, trading_day=None):
+        selected = [row for row in rows.values()
+                    if table != "positions" or float(row.get("volume") or 0)]
+        if not snapshots.complete(name, table, token, selected, trading_day):
+            snapshots.fail(name, table, token)
     for event_method in (
         "on_account",
         "on_position",
@@ -209,6 +233,8 @@ def instrument(gateway, kind, status, policy, collision_check, position_complete
                 data.source_currency = getattr(collector, "currency", None)
             else:
                 data.source_currency = None
+            if event_method in capture_tables:
+                observe(event_method, data)
             native(data)
 
         setattr(gateway, event_method, provenance)
@@ -224,6 +250,7 @@ def instrument(gateway, kind, status, policy, collision_check, position_complete
     def full_position_query(obj, method, ctp=False):
         original = getattr(obj, method)
 
+        @wraps(original)
         def receive(*args, **kwargs):
             parameters = inspect.signature(original).bind(*args, **kwargs).arguments
             collector.seen = set()
@@ -274,6 +301,9 @@ def instrument(gateway, kind, status, policy, collision_check, position_complete
 
         setattr(gateway, method, emit)
     if kind == "ctp":
+        from vnpy_ctp.gateway.ctp_gateway import symbol_contract_map
+
+        trading_day = None
         before(
             gateway.td_api,
             "onRspQryTradingAccount",
@@ -286,11 +316,14 @@ def instrument(gateway, kind, status, policy, collision_check, position_complete
             after(api, "onFrontDisconnected", disconnect)
 
             def login(p, source=source):
+                nonlocal trading_day
                 if p["error"].get("ErrorID"):
                     update(
                         state="AUTHENTICATION_FAILED", error_code="CTP_LOGIN_REJECTED"
                     )
                 elif source == "td":
+                    parsed = (p.get("data") or {}).get("TradingDay")
+                    trading_day = parsed if isinstance(parsed, str) and len(parsed) == 8 and parsed.isascii() and parsed.isdecimal() else None
                     update(authenticated=True, network=True)
                 else:
                     update(
@@ -318,6 +351,61 @@ def instrument(gateway, kind, status, policy, collision_check, position_complete
             completed("positions_initialized"),
         )
         full_position_query(gateway.td_api, "onRspQryInvestorPosition", ctp=True)
+
+        def capture_ctp(table, request_name, callback_name):
+            api = gateway.td_api
+            request = getattr(api, request_name)
+            callback = getattr(api, callback_name)
+            signature = inspect.signature(callback)
+            batch = None
+
+            def issue(payload, reqid):
+                nonlocal batch
+                if table == "positions" and batch:
+                    api.positions.clear()
+                token = snapshots.begin(name, table)
+                batch = (reqid, token, {})
+                result = request(payload, reqid)
+                if result != 0 and batch and batch[0] == reqid:
+                    snapshots.fail(name, table, token)
+                    batch = (reqid, token, None)
+                return result
+
+            @wraps(callback)
+            def receive(*args, **kwargs):
+                nonlocal batch
+                p = signature.bind(*args, **kwargs).arguments
+                if batch is None:
+                    return callback(*args, **kwargs)
+                reqid, token, rows = batch
+                if p["reqid"] != reqid or not snapshots.is_current(name, table, token) or rows is None:
+                    return None
+                data = p.get("data") or {}
+                incomplete = table == "positions" and data and (
+                    "Position" not in data
+                    or data["Position"] and data.get("InstrumentID") not in symbol_contract_map
+                )
+                if (p.get("error") or {}).get("ErrorID") or incomplete:
+                    if table == "positions":
+                        api.positions.clear()
+                    snapshots.fail(name, table, token)
+                    batch = (reqid, token, None)
+                    return None
+                collector.snapshot_rows = {table: rows}
+                try:
+                    result = callback(*args, **kwargs)
+                finally:
+                    collector.snapshot_rows = None
+                if p["last"]:
+                    finish(table, token, rows, trading_day)
+                    batch = (reqid, token, None)
+                return result
+
+            setattr(api, request_name, issue)
+            setattr(api, callback_name, receive)
+
+        capture_ctp("accounts", "reqQryTradingAccount", "onRspQryTradingAccount")
+        capture_ctp("positions", "reqQryInvestorPosition", "onRspQryInvestorPosition")
         after(
             gateway.td_api,
             "onRspAuthenticate",
@@ -369,8 +457,16 @@ def instrument(gateway, kind, status, policy, collision_check, position_complete
         after(api, "connectAck", lambda p: update(network=True))
         after(api, "connectionClosed", disconnect)
 
+        def begin_ib():
+            api.accounts.clear()
+            ib_batches.clear()
+            ib_batches.update({
+                table: (snapshots.begin(name, table), {}) for table in ("accounts", "positions")
+            })
+
         def authenticated(p):
             update(authenticated=True, network=True)
+            begin_ib()
             # Explicit native read requests provide end callbacks, including empty positions.
             api.client.reqPositions()
             api.client.reqOpenOrders()
@@ -403,6 +499,35 @@ def instrument(gateway, kind, status, policy, collision_check, position_complete
                 ),
             )
 
+        def finish_ib(p):
+            if p.get("accountName") != api.account or not ib_batches:
+                return
+            api.updateAccountTime("")
+            for table, (token, rows) in tuple(ib_batches.items()):
+                if rows is not None:
+                    finish(table, token, rows)
+                    if table == "positions":
+                        update(positions_initialized=True)
+            ib_batches.clear()
+
+        after(api, "accountDownloadEnd", finish_ib)
+
+        def observe_portfolio(p):
+            if p.get("accountName") != api.account or not p.get("position"):
+                return
+            contract = p["contract"]
+            from vnpy_ib.ib_gateway import EXCHANGE_IB2VT
+
+            exchange = contract.exchange or contract.primaryExchange
+            if exchange and exchange not in EXCHANGE_IB2VT:
+                position_batch = ib_batches.get("positions")
+                token = position_batch[0] if position_batch else snapshots.begin(name, "positions")
+                snapshots.fail(name, "positions", token)
+                if position_batch:
+                    ib_batches["positions"] = (token, None)
+
+        after(api, "updatePortfolio", observe_portfolio)
+
         def ib_error(p):
             code = p.get("errorCode")
             if code in (502, 504, 1100, 1300):
@@ -412,6 +537,7 @@ def instrument(gateway, kind, status, policy, collision_check, position_complete
                 # Recovery is not proof that prior snapshots are still current.
                 status.connecting(name)
                 update(network=True, authenticated=True)
+                begin_ib()
                 api.client.reqPositions()
                 api.client.reqAccountUpdates(True, api.account)
             elif code == 2104:
@@ -469,6 +595,45 @@ def instrument(gateway, kind, status, policy, collision_check, position_complete
                 ),
             )
             full_position_query(rest, "on_query_position")
+
+        request = rest.add_request
+        request_signature = inspect.signature(request)
+
+        @wraps(request)
+        def snapshot_request(*args, **kwargs):
+            bound = request_signature.bind(*args, **kwargs)
+            callback = bound.arguments.get("callback")
+            callback_name = getattr(callback, "__name__", "")
+            if callback_name == "on_query_account":
+                tables = ("accounts", "positions") if kind == "binance_spot" else ("accounts",)
+            elif callback_name == "on_query_position":
+                tables = ("positions",)
+            else:
+                return request(*args, **kwargs)
+            tokens = {table: snapshots.begin(name, table) for table in tables}
+
+            def receive(data, req):
+                if not all(snapshots.is_current(name, table, token) for table, token in tokens.items()):
+                    return
+                rows = {table: {} for table in tables}
+                collector.snapshot_rows = rows
+                try:
+                    if not isinstance(data, (dict, list)) or isinstance(data, dict) and (
+                        data.get("code") not in (None, 0) or kind == "binance_spot" and "balances" not in data
+                    ):
+                        for table, token in tokens.items():
+                            snapshots.fail(name, table, token)
+                        return
+                    callback(data, req)
+                    for table, token in tokens.items():
+                        finish(table, token, rows[table])
+                finally:
+                    collector.snapshot_rows = None
+
+            bound.arguments["callback"] = receive
+            return request(*bound.args, **bound.kwargs)
+
+        rest.add_request = snapshot_request
 
         def refresh():
             rest.query_account()

@@ -9,7 +9,8 @@ param(
     [string]$ProjectGitConfig,
     [string]$ListenAddress = '127.0.0.1',
     [string]$AllowedPeer,
-    [switch]$VpcSecurityGroupConfirmed
+    [switch]$VpcSecurityGroupConfirmed,
+    [switch]$PreserveFirewall
 )
 
 $ErrorActionPreference = 'Stop'
@@ -222,6 +223,17 @@ try {
                 !(Get-NetIPAddress -IPAddress $ListenAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue)) {
                 throw 'Private binding requires an assigned private IPv4 address, one private peer and confirmed security group'
             }
+            if ($PreserveFirewall) {
+                $rule = Get-NetFirewallRule -Name 'TradingServer-VPC-RPC' -ErrorAction Stop
+                $addresses = $rule | Get-NetFirewallAddressFilter
+                $ports = $rule | Get-NetFirewallPortFilter
+                if ($rule.Enabled -ne 'True' -or $rule.Direction -ne 'Inbound' -or $rule.Action -ne 'Allow' -or
+                    ($addresses.LocalAddress -join ',') -ne $ListenAddress -or
+                    ($addresses.RemoteAddress -join ',') -ne $AllowedPeer -or
+                    $ports.Protocol -ne 'TCP' -or (($ports.LocalPort | Sort-Object) -join ',') -ne '4101,4102') {
+                    throw 'Existing CTP RPC firewall rule differs from the deployment'
+                }
+            }
         }
         foreach ($directory in $app,$base,$deployment,$releases,$runtime,$scripts,$logs,$data,$state,$secrets,$cache,$configDir) {
             New-Item -ItemType Directory -Path $directory -Force | Out-Null
@@ -270,7 +282,7 @@ try {
         foreach ($path in $logs,$data,$state) { Set-PrivateAcl $path 'Modify' -Directory }
         Set-PrivateAcl $key 'Read'
         Set-PrivateAcl $encrypted 'Read'
-        if ($plan.listen -ne '127.0.0.1') {
+        if ($plan.listen -ne '127.0.0.1' -and !$PreserveFirewall) {
             $rule = 'TradingServer-VPC-RPC'
             $existing = Get-NetFirewallRule -Name $rule -ErrorAction SilentlyContinue
             if ($existing) {
@@ -297,7 +309,7 @@ try {
         if ($old -and $Action -ne 'rollback') {
             Write-JsonFile $previous $old
             $guard.ReleaseMutex()
-            try { & $PSCommandPath -Action rollback }
+            try { & $PSCommandPath -Action rollback -PreserveFirewall:$PreserveFirewall }
             finally { [void]$guard.WaitOne() }
         }
         throw

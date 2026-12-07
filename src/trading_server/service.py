@@ -14,6 +14,7 @@ from .config import settings
 from .market_leases import MarketLeases
 from .safety import Policy
 from .status import Status
+from .snapshots import SnapshotStore, snapshot_record
 from .time_semantics import rpc_record
 
 
@@ -37,6 +38,7 @@ class Runtime:
         self.status_logger = None
         self.logged_states = {}
         self.status = Status(cfg["gateways"])
+        self.snapshots = None
         self.policy = Policy(cfg.get("allow_trading", False))
         try:
             # vn.py chooses its data directory at import time, before MainEngine.
@@ -73,6 +75,8 @@ class Runtime:
             )
             if log_directory:
                 self.status_logger = logger
+            snapshot_path = cfg.get("oms_snapshot_path") or self.root / "oms-snapshot.sqlite3"
+            self.snapshots = SnapshotStore(snapshot_path, self.status, logger)
             if cfg.get("logging", {}).get("console"):
                 import sys
 
@@ -153,6 +157,7 @@ class Runtime:
                     self.policy,
                     self.check_contract,
                     self.position_complete,
+                    snapshots=self.snapshots,
                     ib_market_contracts=entry.get("ib_market_contracts", ()),
                 )
             self.main.event_engine.register(
@@ -169,6 +174,8 @@ class Runtime:
             if hasattr(self, "main"):
                 self.main.close()
             self.connect_pool.shutdown(wait=False, cancel_futures=True)
+            if self.snapshots is not None:
+                self.snapshots.close()
             self.lock.release()
             raise
 
@@ -359,6 +366,14 @@ class Runtime:
                     orders_initialized=True,
                     trades_initialized=True,
                 )
+                def complete_mock():
+                    for table in ("accounts", "positions"):
+                        token = self.snapshots.begin(name, table)
+                        records = [snapshot_record(row, table) for row in getattr(self.main, "get_all_" + table)()
+                                   if row.gateway_name == name]
+                        self.snapshots.complete(name, table, token, records)
+
+                self.rpc.read_on_event_thread(complete_mock)
         except Exception as exc:
             # Do not include third-party exception text, settings or signed URLs.
             code = (
@@ -426,6 +441,7 @@ class Runtime:
             stopping=self.closed,
             recorded_at=datetime.now(timezone.utc).isoformat(),
             rpc_active=bool(hasattr(self, "rpc") and self.rpc.server.is_active()),
+            oms_snapshots=self.snapshots.diagnostics() if self.snapshots is not None else None,
         )
 
     def persist(self):
@@ -470,4 +486,5 @@ class Runtime:
                     name, state="STOPPED", network=False, authenticated=False
                 )
         self.persist()
+        self.snapshots.close()
         self.lock.release()

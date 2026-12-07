@@ -102,14 +102,19 @@ class CentralRpcEngine(RpcEngine):
             future.set_exception(RuntimeError("SNAPSHOT_READ_FAILED"))
 
     def get_gateway_snapshot(self, gateway_name):
-        if gateway_name not in self.main_engine.runtime.status.rows:
+        runtime = self.main_engine.runtime
+        if gateway_name not in runtime.status.rows:
             raise ValueError("UNKNOWN_GATEWAY")
 
         def capture():
             return dict(
-                instance_id=self.main_engine.runtime.instance_id,
+                instance_id=runtime.instance_id,
                 sequence=self.sequence,
-                status=self.main_engine.runtime.snapshot()["gateways"][gateway_name],
+                status=runtime.snapshot()["gateways"][gateway_name],
+                account_positions={
+                    table: runtime.snapshots.view(gateway_name, table)
+                    for table in ("accounts", "positions")
+                },
                 **{
                     name: deepcopy(
                         [
