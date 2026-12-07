@@ -49,7 +49,7 @@ function Invoke-Native {
 function Write-JsonFile($Path, $Object) {
     $temp = "$Path.$PID.tmp"
     [IO.File]::WriteAllText($temp, ($Object | ConvertTo-Json -Depth 10), [Text.UTF8Encoding]::new($false))
-    if (Test-Path -LiteralPath $Path) { [IO.File]::Replace($temp, $Path, $null) }
+    if (Test-Path -LiteralPath $Path) { [IO.File]::Replace($temp, $Path, [NullString]::Value) }
     else { [IO.File]::Move($temp, $Path) }
 }
 
@@ -128,7 +128,7 @@ function Prepare-Release {
             Invoke-Native $uv @('sync','--project',$source,'--python',$pythonVersion,'--locked','--no-dev','--extra','ctp','--no-install-project','--no-build') | Out-Null
         }
     }
-    $versions = Invoke-Native $python @('-c','import json, platform, importlib.metadata as m; from vnpy_ctp import CtpGateway; print(json.dumps(dict(python=platform.python_version(),vnpy=m.version("vnpy"),ctp=m.version("vnpy-ctp"))))')
+    $versions = Invoke-Native $python @('-c',"import json, platform, importlib.metadata as m; from vnpy_ctp import CtpGateway; print(json.dumps(dict(python=platform.python_version(),vnpy=m.version('vnpy'),ctp=m.version('vnpy-ctp'))))")
     New-Item -ItemType File -Path (Join-Path $venv '.ready') -Force | Out-Null
     $versions | ConvertFrom-Json
 }
