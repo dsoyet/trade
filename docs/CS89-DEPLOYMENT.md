@@ -6,7 +6,7 @@ CS89 使用与 OVH 同源的 Trading Server。服务 `TradingServer` 以虚拟�
 
 ## 首次部署
 
-管理员使用已获授权的部署文件执行以下命令。Git 配置应为项目级配置，通过明确路径传入。CS89 的 age 私钥保留在 ProgramData 的 `sops\age\keys.txt`。CTP 密文的接收者仅为管理员和 CS89，服务进程直接把 SOPS 解密结果读入内存。
+管理员使用已获授权的部署文件执行以下命令。Git 配置应为项目级配置，通过明确路径传入。CS89 的 age 私钥保留在 ProgramData 的 `sops\age\keys.txt`。新版本 CTP 密文的唯一接收者是 CS89，服务进程直接把 SOPS 解密结果读入内存。对应机器身份备份集中在 Share Vault，恢复由获授权的控制端处理。
 
 ```powershell
 .\service.ps1 -Action install -Revision <完整SHA> -ProjectGitConfig <项目git配置> `
