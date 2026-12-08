@@ -121,6 +121,9 @@ def fetch_page(read, source, start, end, size, page=1):
     raw = read(source.path, params)
     if capital and isinstance(raw, list):
         raw = {"rows": raw, "total": len(raw)}
+    if (source.mode == "transfer" and isinstance(raw, dict) and type(raw.get("total")) is int
+            and raw["total"] == 0 and "rows" not in raw):
+        return [], 0
     if not isinstance(raw, dict) or not isinstance(raw.get("rows"), list):
         code = raw.get("code") if isinstance(raw, dict) else None
         raise IncomeError(f"INCOME_BINANCE_{code}" if type(code) is int else "INCOME_MALFORMED_RESPONSE")

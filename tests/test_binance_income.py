@@ -5,7 +5,7 @@ import sqlite3
 
 import pytest
 
-from trading_server.binance_income import BFUSD_REWARDS, SOURCES, WALLET, parse_spot, scan_pages
+from trading_server.binance_income import BFUSD_REWARDS, SOURCES, WALLET, fetch_page, parse_spot, scan_pages
 from trading_server.income import IncomeError, IncomeLedger, epoch_millis, query_ledgers, setup
 
 
@@ -78,3 +78,10 @@ def test_paged_scan_and_principal():
                                                  receiveAsset="BFUSD", receiveAmount="10.5", status="SUCCESS"))
     assert principal.income_type == "TRANSFER" and str(principal.amount) == "-10.5"
     assert principal.extra["receiveAsset"] == "BFUSD"
+
+
+def test_empty_transfer_requires_explicit_zero_total():
+    source = next(source for source in SOURCES if source.transfer == "PORTFOLIO_MARGIN_MAIN")
+    assert fetch_page(lambda *_: {"total": 0}, source, 0, 1, 100) == ([], 0)
+    with pytest.raises(IncomeError, match="MALFORMED_RESPONSE"):
+        fetch_page(lambda *_: {}, source, 0, 1, 100)
