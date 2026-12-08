@@ -10,6 +10,7 @@ from copy import copy
 
 from filelock import FileLock
 
+from .bootstrap import prepare
 from .config import settings
 from .market_leases import MarketLeases
 from .safety import Policy
@@ -41,13 +42,7 @@ class Runtime:
         self.snapshots = None
         self.policy = Policy(cfg.get("allow_trading", False))
         try:
-            # vn.py chooses its data directory at import time, before MainEngine.
-            (self.root / ".vntrader").mkdir(exist_ok=True)
-            os.chdir(self.root)
-            from vnpy.trader import utility
-
-            utility.TRADER_DIR = self.root
-            utility.TEMP_DIR = self.root / ".vntrader"
+            prepare(self.root)
             from vnpy.trader.setting import SETTINGS
 
             log_directory = cfg.get("logging", {}).get("directory")

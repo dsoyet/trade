@@ -4,6 +4,8 @@ __pycache__/
 .ruff_cache/
 artifacts/
 runtime/
+.vntrader/
+.duckdb/
 secrets/
 config/*.local.json
 *.egg-info/
