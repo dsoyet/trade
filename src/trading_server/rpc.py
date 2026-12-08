@@ -72,7 +72,14 @@ class CentralRpcEngine(RpcEngine):
         self.server.register(self.wake_clients)
         self.server.register(self.pub_probe)
         runtime = self.main_engine.runtime
-        if "transactional_rpc" in runtime.cfg:
+        if "order_rpc" in runtime.cfg:
+            for name in ("send_order", "cancel_order", "send_orders", "cancel_orders", "send_quote", "cancel_quote"):
+                def reject(*args, **kwargs):
+                    raise PermissionError("AUTHENTICATED_ORDER_RPC_REQUIRED")
+
+                reject.__name__ = name
+                self.server.register(reject)
+        elif "transactional_rpc" in runtime.cfg:
             from trading_mcp.phase1_guard import TradingGuard
 
             TradingGuard(

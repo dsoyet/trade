@@ -227,6 +227,25 @@ def request_for(direction=None, offset=None, volume=0.01, price=660):
     )
 
 
+def test_prepare_post_only_and_reduce_only_without_sending(gateway):
+    from vnpy.trader.constant import Offset
+
+    gateway = armed_gateway(gateway)
+    gateway.hedged = False
+    order = request_for(direction=Direction.SHORT, offset=Offset.CLOSE)
+    order.extra = {"post_only": True}
+    params = gateway.prepare_order(order)
+    assert params["timeInForce"] == "GTX" and params["reduceOnly"] == "true"
+    assert gateway.rest_api.queue.empty()
+    with pytest.raises(ValueError, match="PRICE_TICK"):
+        gateway.prepare_order(request_for(price=660.001))
+    with pytest.raises(ValueError, match="QUANTITY_STEP"):
+        gateway.prepare_order(request_for(volume=0.011))
+    gateway.stream_connected = False
+    with pytest.raises(RuntimeError, match="NOT_READY"):
+        gateway.prepare_order(order)
+
+
 def test_hedge_order_cancel_wire_and_durable_intent(gateway, tmp_path):
     from vnpy.trader.constant import Offset
     from vnpy.trader.object import CancelRequest

@@ -42,6 +42,7 @@ class Runtime:
         self.status = Status(cfg["gateways"])
         self.snapshots = None
         self.income_ledgers = {}
+        self.order_rpc = None
         self.policy = Policy(cfg.get("allow_trading", False))
         try:
             prepare(self.root)
@@ -179,11 +180,17 @@ class Runtime:
             self.rpc = self.main.add_app(CentralRpcApp)
             if not self.rpc.start(cfg["rpc"]["rep"], cfg["rpc"]["pub"]):
                 raise RuntimeError("RPC_BIND_FAILED")
+            if "order_rpc" in cfg:
+                from .order_rpc import LocalOrderListener
+
+                self.order_rpc = LocalOrderListener(self, cfg["order_rpc"])
             for entry in cfg["gateways"]:
                 if entry.get("enabled") and entry.get("auto_connect"):
                     self.connect_gateway(entry["name"])
             self.persist()
         except BaseException:
+            if self.order_rpc is not None:
+                self.order_rpc.close()
             for ledger in self.income_ledgers.values():
                 ledger.close()
             if hasattr(self, "main"):
@@ -491,6 +498,8 @@ class Runtime:
         if self.closed:
             return
         self.closed = True
+        if self.order_rpc is not None:
+            self.order_rpc.close()
         for ledger in self.income_ledgers.values():
             ledger.close()
         # Stop ingress first, then wait for finite connection jobs before closing gateways.

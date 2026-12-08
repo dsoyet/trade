@@ -775,6 +775,10 @@ class BinancePortfolioGateway(BinanceLinearGateway):
         self.rest_api.query_position()
 
     def send_order(self, req):
+        params = self.prepare_order(req)
+        return self.place_prepared_order(params, "ct" + uuid.uuid4().hex[:28])
+
+    def prepare_order(self, req):
         self.require_trading()
         if (
             hasattr(self, "central_status")
@@ -865,13 +869,18 @@ class BinancePortfolioGateway(BinanceLinearGateway):
             minimum = Decimal(filters.get("MIN_NOTIONAL", {}).get("notional", "0"))
             if price * quantity < minimum and req.offset != Offset.CLOSE:
                 raise ValueError("BELOW_MIN_NOTIONAL")
-        client = "ct" + uuid.uuid4().hex[:28]
-        params["newClientOrderId"] = client
+        return params
+
+    def place_prepared_order(self, params, client):
+        self.require_trading()
+        if not self.stream_connected or self.hedged is None or self.uncertain:
+            raise RuntimeError("PORTFOLIO_STREAM_MODE_OR_RECOVERY_NOT_READY")
+        params = dict(params, newClientOrderId=client)
         row = dict(
-            symbol=symbol,
+            symbol=params["symbol"],
             clientOrderId=client,
-            side=side,
-            positionSide=position_side,
+            side=params["side"],
+            positionSide=params["positionSide"],
             type=params["type"],
             timeInForce=params.get("timeInForce", "GTC"),
             price=params.get("price", "0"),
