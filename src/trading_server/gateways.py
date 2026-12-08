@@ -167,6 +167,73 @@ def before(obj, method, callback):
     setattr(obj, method, observed)
 
 
+def retry_ctp_authentication(gateway, update):
+    """Retry explicit front-not-ready replies on the current trading connection."""
+    from vnpy.event import EVENT_TIMER
+
+    api = gateway.td_api
+    engine = gateway.event_engine
+    lock = RLock()
+    delays = (15, 60)
+    online = False
+    attempts = 0
+    retry_at = None
+
+    def front(connected):
+        nonlocal online, retry_at, attempts
+        with lock:
+            online = connected
+            retry_at = None
+            attempts = 0
+
+    before(api, "onFrontConnected", lambda _: front(True))
+    before(api, "onFrontDisconnected", lambda _: front(False))
+
+    def response(parameters):
+        nonlocal retry_at
+        if not parameters["last"]:
+            return
+        error = int((parameters["error"] or {}).get("ErrorID", 0))
+        with lock:
+            if not online:
+                return
+            if not error:
+                retry_at = None
+                update(ctp_auth_error_id=None, error_code=None)
+            elif error in (7, 8) and attempts < len(delays):
+                if retry_at is None:
+                    retry_at = time.monotonic() + delays[attempts]
+                update(state="NETWORK_CONNECTED", authenticated=False,
+                       error_code="CTP_AUTH_FRONT_NOT_READY", ctp_auth_error_id=error)
+            else:
+                retry_at = None
+                update(state="AUTHENTICATION_FAILED", authenticated=False,
+                       error_code="CTP_AUTH_REJECTED", ctp_auth_error_id=error)
+
+    after(api, "onRspAuthenticate", response)
+
+    def retry(_):
+        nonlocal retry_at, attempts
+        with lock:
+            if not online or retry_at is None or time.monotonic() < retry_at:
+                return
+            retry_at = None
+            attempts += 1
+            gateway.write_log(f"CTP trading front authentication retry {attempts}/{len(delays)}")
+            api.authenticate()
+
+    engine.register(EVENT_TIMER, retry)
+    original_close = gateway.close
+
+    @wraps(original_close)
+    def close():
+        front(False)
+        engine.unregister(EVENT_TIMER, retry)
+        return original_close()
+
+    gateway.close = close
+
+
 def instrument(gateway, kind, status, policy, collision_check, position_complete, *,
                snapshots, ib_market_contracts=()):
     name = gateway.gateway_name
@@ -406,15 +473,7 @@ def instrument(gateway, kind, status, policy, collision_check, position_complete
 
         capture_ctp("accounts", "reqQryTradingAccount", "onRspQryTradingAccount")
         capture_ctp("positions", "reqQryInvestorPosition", "onRspQryInvestorPosition")
-        after(
-            gateway.td_api,
-            "onRspAuthenticate",
-            lambda p: (
-                update(state="AUTHENTICATION_FAILED", error_code="CTP_AUTH_REJECTED")
-                if p["error"].get("ErrorID")
-                else None
-            ),
-        )
+        retry_ctp_authentication(gateway, update)
     elif kind == "ib":
         from vnpy.trader.constant import Exchange
         from vnpy_ib.ib_gateway import generate_ib_contract

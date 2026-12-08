@@ -88,6 +88,77 @@ def test_ctp_native_empty_last_callback_confirms_zero_snapshot(tmp_path):
         runtime.close()
 
 
+def test_ctp_transient_auth_errors_retry_and_stop_after_success_disconnect_or_limit(monkeypatch):
+    from types import SimpleNamespace
+
+    from trading_server import gateways
+
+    now = 0
+    monkeypatch.setattr(gateways, "time", SimpleNamespace(monotonic=lambda: now))
+    timer_handlers = set()
+    requests = []
+    state = {}
+    api = SimpleNamespace(
+        authenticate=lambda: requests.append(now),
+        onFrontConnected=lambda: None,
+        onFrontDisconnected=lambda reason: None,
+        onRspAuthenticate=lambda data, error, reqid, last: None,
+    )
+    gateway = SimpleNamespace(
+        td_api=api,
+        event_engine=SimpleNamespace(
+            register=lambda name, handler: timer_handlers.add(handler),
+            unregister=lambda name, handler: timer_handlers.remove(handler),
+        ),
+        close=lambda: None,
+        write_log=lambda message: None,
+    )
+    gateways.retry_ctp_authentication(gateway, state.update)
+    timer, = timer_handlers
+
+    api.onFrontConnected()
+    api.onRspAuthenticate({}, {"ErrorID": 7}, 1, True)
+    assert state["error_code"] == "CTP_AUTH_FRONT_NOT_READY"
+    assert state["ctp_auth_error_id"] == 7
+    now = 14
+    timer(None)
+    assert not requests
+    now = 15
+    timer(None)
+    api.onRspAuthenticate({}, {"ErrorID": 8}, 2, True)
+    now = 75
+    timer(None)
+    api.onRspAuthenticate({}, {"ErrorID": 7}, 3, True)
+    now = 200
+    timer(None)
+    assert requests == [15, 75]
+    assert state["state"] == "AUTHENTICATION_FAILED"
+
+    api.onFrontConnected()
+    api.onRspAuthenticate({}, {"ErrorID": 7}, 4, True)
+    api.onFrontDisconnected(4097)
+    now = 300
+    timer(None)
+    api.onFrontConnected()
+    api.onRspAuthenticate({}, {"ErrorID": 63}, 5, True)
+    now = 400
+    timer(None)
+    assert requests == [15, 75]
+    assert state["ctp_auth_error_id"] == 63
+
+    api.onFrontConnected()
+    api.onRspAuthenticate({}, {"ErrorID": 8}, 6, True)
+    now = 415
+    timer(None)
+    api.onRspAuthenticate({}, {"ErrorID": 0}, 7, True)
+    now = 500
+    timer(None)
+    assert requests == [15, 75, 415]
+    assert state["error_code"] is None
+    gateway.close()
+    assert not timer_handlers
+
+
 class Http:
     def __init__(self, hedge=False, margin="CROSSED"):
         self.hedge = hedge
