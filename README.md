@@ -2,6 +2,8 @@
 
 基于社区版 vn.py 的中央交易服务器，复用 MainEngine、EventEngine、OMS、官方 Gateway、RpcService 和原生 Qt 界面。
 
+币安 Portfolio Margin 资金流水的同步和 RPC 接口见 [Account income ledger](docs/INCOME-HISTORY.md)。
+
 已完成离线回归以及 CTP、IB、Binance 现货和统一账户的独立连接验证。各网关的验收范围及待测事项见[验证说明](docs/ACCEPTANCE.md)。
 
 ## 安装与启动

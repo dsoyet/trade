@@ -6,6 +6,7 @@ import math
 import time
 import uuid
 from collections import Counter
+from concurrent.futures import Future, TimeoutError
 from datetime import datetime, timezone
 from decimal import Decimal
 from threading import RLock
@@ -24,6 +25,7 @@ from vnpy_binance.linear_gateway import (
 )
 
 from .binance_history import query_klines
+from .income import IncomeError, PATH as INCOME_PATH
 
 PAPI = "https://papi.binance.com"
 PUBLIC = "https://fapi.binance.com"
@@ -36,6 +38,7 @@ READ_PATHS = {
     "/papi/v1/um/order",
     "/papi/v1/um/userTrades",
     "/papi/v1/um/positionSide/dual",
+    INCOME_PATH,
 }
 TERMINAL = {"FILLED", "CANCELED", "EXPIRED", "EXPIRED_IN_MATCH", "REJECTED"}
 TRADE_PAGE_SIZE = 1000
@@ -134,6 +137,35 @@ class PortfolioRestApi(RestApi):
 
     def query_account(self):
         self.add_request("GET", "/papi/v1/account", callback=self.on_query_account)
+
+    def income_page(self, start, end, limit, *, symbol=None, income_type=None):
+        result = Future()
+
+        def failed(code, request):
+            cooldown = 0
+            if code in (418, 429):
+                try:
+                    cooldown = min(86400, max(60, int(request.response.headers.get("Retry-After", 60))))
+                except (AttributeError, TypeError, ValueError):
+                    cooldown = 120
+            result.set_exception(IncomeError(f"INCOME_HTTP_{int(code)}", cooldown))
+
+        def error(*args):
+            result.set_exception(IncomeError("INCOME_TRANSPORT_ERROR"))
+
+        params = dict(startTime=start, endTime=end, limit=limit)
+        if symbol is not None:
+            params["symbol"] = symbol
+        if income_type is not None:
+            params["incomeType"] = income_type
+        if self.add_request("GET", INCOME_PATH, params=params,
+                            callback=lambda data, request: result.set_result(data),
+                            on_failed=failed, on_error=error) is None:
+            raise IncomeError("INCOME_REQUEST_PENDING")
+        try:
+            return result.result(timeout=25)
+        except TimeoutError:
+            raise IncomeError("INCOME_UPSTREAM_TIMEOUT") from None
 
     def query_position(self):
         self.add_request(

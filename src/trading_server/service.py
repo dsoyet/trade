@@ -15,6 +15,7 @@ from .config import settings
 from .market_leases import MarketLeases
 from .safety import Policy
 from .status import Status
+from .income import IncomeLedger
 from .snapshots import SnapshotStore, snapshot_record
 from .time_semantics import rpc_record
 
@@ -40,6 +41,7 @@ class Runtime:
         self.logged_states = {}
         self.status = Status(cfg["gateways"])
         self.snapshots = None
+        self.income_ledgers = {}
         self.policy = Policy(cfg.get("allow_trading", False))
         try:
             prepare(self.root)
@@ -155,6 +157,22 @@ class Runtime:
                     snapshots=self.snapshots,
                     ib_market_contracts=entry.get("ib_market_contracts", ()),
                 )
+                if entry["kind"] == "binance_portfolio":
+                    try:
+                        api_key = settings(cfg, entry).get("API Key")
+                    except (OSError, ValueError):
+                        api_key = None
+                    if isinstance(api_key, str) and api_key:
+                        def income_online(name=entry["name"], rest=gateway.rest_api):
+                            _, row = self.status.snapshot_evidence(name)
+                            return rest.active and row["authenticated"] and row["network"] and row["state"] in {
+                                "READY", "AUTHENTICATED_INITIALIZING",
+                            }
+
+                        ledger = IncomeLedger(snapshot_path, entry["name"], api_key,
+                                              gateway.rest_api.income_page, income_online, logger, cfg)
+                        self.income_ledgers[entry["name"]] = ledger
+                        ledger.thread.start()
             self.main.event_engine.register(
                 "eCentralPositionsEnd", self.on_positions_end
             )
@@ -166,6 +184,8 @@ class Runtime:
                     self.connect_gateway(entry["name"])
             self.persist()
         except BaseException:
+            for ledger in self.income_ledgers.values():
+                ledger.close()
             if hasattr(self, "main"):
                 self.main.close()
             self.connect_pool.shutdown(wait=False, cancel_futures=True)
@@ -471,6 +491,8 @@ class Runtime:
         if self.closed:
             return
         self.closed = True
+        for ledger in self.income_ledgers.values():
+            ledger.close()
         # Stop ingress first, then wait for finite connection jobs before closing gateways.
         self.rpc.close()
         self.connect_pool.shutdown(wait=True, cancel_futures=True)

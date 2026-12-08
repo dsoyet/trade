@@ -13,6 +13,8 @@ from vnpy.trader.event import EVENT_TIMER
 from vnpy.trader.gateway import BaseGateway
 
 from .time_semantics import rpc_record
+from .income import TYPES, query_parameters
+import sqlite3
 
 CONTROL_EVENT = "eCentralRead"
 TABLES = (
@@ -57,6 +59,9 @@ class CentralRpcEngine(RpcEngine):
             self.server.register(read_record)
         self.server.register(self.get_gateway_snapshot)
         self.server.register(self.get_server_status)
+        self.server.register(self.get_income_capability)
+        self.server.register(self.get_income_history)
+        self.server.register(self.get_income_summary)
         self.server.register(self.get_market_data_state)
         self.server.register(self.acquire_market_data)
         self.server.register(self.release_market_data)
@@ -131,6 +136,42 @@ class CentralRpcEngine(RpcEngine):
 
     def get_server_status(self):
         return self.main_engine.runtime.snapshot()
+
+    def get_income_capability(self, gateway):
+        row = self.main_engine.runtime.status.rows.get(gateway)
+        if row is None:
+            raise ValueError("UNKNOWN_GATEWAY")
+        supported = row["kind"] == "binance_portfolio"
+        return {"supported": supported, "persistent": supported,
+                "supported_income_types": list(TYPES) if supported else [],
+                "preserves_other_types": supported}
+
+    def get_income_history(self, gateway, filters):
+        return self.query_income(gateway, filters)
+
+    def get_income_summary(self, gateway, filters, groups):
+        if groups is None:
+            groups = []
+        return self.query_income(gateway, filters, groups)
+
+    def query_income(self, gateway, filters, groups=None):
+        if not self.get_income_capability(gateway)["supported"]:
+            return {"ok": False, "error": "INCOME_UNSUPPORTED", "gateway": gateway}
+        ledger = self.main_engine.runtime.income_ledgers.get(gateway)
+        try:
+            if ledger is not None:
+                return ledger.query(filters, groups)
+            query_parameters(filters, groups)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc) if str(exc).startswith(("INCOME_", "INVALID_"))
+                    else "INVALID_INCOME_QUERY", "gateway": gateway}
+        except sqlite3.Error:
+            pass
+        return {"ok": True, "gateway": gateway, "data_state": "unavailable",
+                "complete_in_scope": False, "sync_state": "unavailable",
+                "sync_error": "INCOME_STORAGE_OR_ACCOUNT_UNAVAILABLE",
+                "last_sync_at": None, "coverage_start": None, "coverage_end": None,
+                **({"items": [], "next_cursor": None} if groups is None else {"groups": []})}
 
     def query_history(self, req, gateway_name):
         gateway = self.main_engine.gateways.get(gateway_name)

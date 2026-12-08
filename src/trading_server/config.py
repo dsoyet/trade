@@ -11,6 +11,9 @@ KINDS = {"ctp", "binance_spot", "binance_linear", "binance_portfolio", "ib", "mo
 def load(path):
     path = Path(path).resolve()
     cfg = json.loads(path.read_text(encoding="utf-8-sig"))
+    if "income_history" in cfg:
+        from .income import duration_config
+        duration_config(cfg)
     for key in ("allow_trading", "allow_connections", "trusted_network"):
         if type(cfg.get(key, False)) is not bool:
             raise ValueError(f"{key} must be a JSON boolean")
