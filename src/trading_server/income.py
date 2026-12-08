@@ -7,6 +7,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal, DecimalException, localcontext
 import hashlib
+from itertools import islice
 import json
 import os
 from pathlib import Path
@@ -22,8 +23,14 @@ ACCOUNT = "PORTFOLIO_USD"
 DAY = 86_400_000
 PAGE_SIZE = 1000
 TYPES = ("FUNDING_FEE", "REALIZED_PNL", "COMMISSION", "TRANSFER")
+TRADING = frozenset(TYPES[:3])
+EARN = {"EARN_REWARD"}
+INTEREST = {"INTEREST_INCOME", "INTEREST_EXPENSE"}
+OTHER_INCOME = {"REBATE"}
+TAXONOMY = TRADING | EARN | INTEREST | OTHER_INCOME | {"TRANSFER", "DEPOSIT", "WITHDRAWAL", "OTHER"}
 DIMENSIONS = {"contract": "vt_symbol", "income_type": "income_type", "asset": "asset",
-              "account": "source_account", "gateway": "gateway_name"}
+              "account": "source_account", "gateway": "gateway_name", "product_type": "product_type",
+              "product_id": "product_id", "original_income_type": "original_income_type"}
 
 
 class IncomeError(Exception):
@@ -46,6 +53,9 @@ class IncomeData:
     transaction_id: str
     trade_id: str | None
     extra: dict
+    original_income_type: str | None = None
+    product_type: str | None = None
+    product_id: str | None = None
 
     def payload(self):
         row = asdict(self)
@@ -195,10 +205,14 @@ def duration_config(cfg):
 
 
 class IncomeLedger:
-    def __init__(self, path, gateway, api_key, fetch, online, log, cfg=None):
+    def __init__(self, path, gateway, api_key, fetch, online, log, cfg=None, *, source=MARKET,
+                 account=ACCOUNT, parse=parse_income, scanner=scan, products=(), types=None, retention=None):
         self.path = path
         self.gateway = gateway
-        self.identity = f"{gateway}:{MARKET}:{hashlib.sha256(api_key.encode()).hexdigest()}"
+        self.identity = f"{gateway}:{source}:{hashlib.sha256(api_key.encode()).hexdigest()}"
+        self.source, self.account, self.parse, self.scanner = source, account, parse, scanner
+        self.products, self.types = products, types
+        self.retention = retention or retention_floor
         self.fetch = fetch
         self.online = online
         self.log = log
@@ -226,7 +240,7 @@ class IncomeLedger:
                           (self.identity,)).fetchone() or (None, None, 0)
 
     def save(self, db, start, end, raw, complete):
-        batch = [parse_income(self.gateway, row) for row in raw]
+        batch = [item for row in raw for item in [self.parse(self.gateway, row)] if item is not None]
         changes = db.total_changes
         with db:
             for row in batch:
@@ -250,17 +264,17 @@ class IncomeLedger:
 
     def sync(self, db, start, end):
         complete = True
-        for left, right, rows, confirmed in scan(self._paced_fetch, start, end):
+        for left, right, rows, confirmed in self.scanner(self._paced_fetch, start, end):
             if self.stopped.is_set():
                 return False
             self.save(db, left, right, rows, confirmed)
             complete &= confirmed
         return complete
 
-    def _paced_fetch(self, start, end, limit):
+    def _paced_fetch(self, *args):
         if self.stopped.wait(1) or not self.online():
             raise IncomeError("INCOME_OFFLINE")
-        return self.fetch(start, end, limit)
+        return self.fetch(*args)
 
     def schedule(self, start, end):
         with self.lock:
@@ -281,7 +295,7 @@ class IncomeLedger:
                             requested, self.pending = self.pending, None
                         try:
                             now = now_ms()
-                            cutoff = retention_floor(now)
+                            cutoff = self.retention(now)
                             _, cursor, _ = self.sync_info(db)
                             start = max(cutoff, now - self.config["initial_days"] * DAY
                                         if not cursor else min(now, cursor) - self.config["overlap_seconds"] * 1000)
@@ -298,7 +312,7 @@ class IncomeLedger:
                         except (IncomeError, sqlite3.Error) as exc:
                             self.sync_state = "failed"
                             self.error = str(exc) if isinstance(exc, IncomeError) else "INCOME_STORAGE_ERROR"
-                            self.log.warning("Income sync gateway={} status={}", self.gateway, self.error)
+                            self.log.warning("Income sync gateway={} source={} status={}", self.gateway, self.source, self.error)
                             delay = max(delay, getattr(exc, "cooldown", 0))
                             if delay > self.config["interval_seconds"]:
                                 self.stopped.wait(delay)
@@ -313,69 +327,175 @@ class IncomeLedger:
             self.log.warning("Income storage unavailable gateway={}", self.gateway)
 
     def query(self, filters, groups=None):
-        query, offset, expected, fingerprint = query_parameters(filters, groups)
-        fingerprint = hashlib.sha256((self.identity + fingerprint).encode()).hexdigest()
-        start, end = query["start"], query["end"]
-        if query["account"] not in (None, ACCOUNT, f"{self.gateway}.{ACCOUNT}"):
+        return query_ledgers([self], filters, groups)
+
+
+def public_income(row):
+    original = row.get("original_income_type") or row["income_type"]
+    normalized = row["income_type"]
+    aliases = {"COMMISSION_REBATE": "REBATE", "REFERRAL_KICKBACK": "REBATE",
+               "BORROW_INTEREST": "INTEREST_EXPENSE"}
+    return row | {"original_income_type": original, "income_type": aliases.get(
+        normalized, normalized if normalized in TAXONOMY else "OTHER"
+    )}
+
+
+def covers_query(ledger, query):
+    if query["product_type"] and query["product_type"] not in ledger.products:
+        return False
+    if query["product_id"]:
+        if not ledger.products or query["product_id"] == "BFUSD" and "BFUSD" not in ledger.products:
+            return False
+        if query["product_id"] != "BFUSD" and ledger.products == ("BFUSD",):
+            return False
+    if query["contract"] and ledger.source != MARKET:
+        return False
+    if query["income_type"] in TAXONOMY and ledger.types is not None and query["income_type"] not in ledger.types:
+        return False
+    return True
+
+
+def daily_key(row):
+    return (row["gateway_name"], row["source_account"], row["datetime"][:10], row["asset"], Decimal(row["amount"]))
+
+
+def query_ledgers(ledgers, filters, groups=None, requested=(), unsupported=()):
+    query, offset, expected, fingerprint = query_parameters(filters, groups)
+    gateway_names = list(requested) or sorted({ledger.gateway for ledger in ledgers})
+    account = query["account"]
+    if account is not None:
+        ledgers = [ledger for ledger in ledgers if account in (ledger.account, f"{ledger.gateway}.{ledger.account}")]
+        if not ledgers:
             raise ValueError("INCOME_ACCOUNT_UNAVAILABLE")
-        path = Path(self.path)
-        if not path.exists():
-            return self.result([], None, [], start, end, False, groups)
+    ledgers = sorted((ledger for ledger in ledgers if covers_query(ledger, query)), key=lambda ledger: ledger.identity)
+    start, end = query["start"], query["end"]
+    result = {"ok": True, "start": iso(start), "end_exclusive": iso(end)}
+    result.update({"gateway": gateway_names[0]} if len(gateway_names) == 1 else {"gateways": gateway_names})
+    if not ledgers and not unsupported:
+        return result | {"ok": False, "error": "INCOME_SCOPE_UNSUPPORTED", "complete_in_scope": False}
+    if not ledgers:
+        path = None
+    else:
+        path = Path(ledgers[0].path)
+    fingerprint = hashlib.sha256(json.dumps(
+        [[ledger.identity for ledger in ledgers], gateway_names, fingerprint], separators=(",", ":")
+    ).encode()).hexdigest()
+    sources = []
+    rows = []
+    ranges = []
+    now = now_ms()
+    if path is not None and path.exists():
         with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
             db.execute("BEGIN")
-            try:
-                coverage = self.coverage(db)
-                last, _, revision = self.sync_info(db)
-            except sqlite3.Error:
-                return self.result([], None, [], start, end, False, groups)
-            if expected is not None and (expected != [revision, fingerprint]):
+            revisions = 0
+            for ledger in ledgers:
+                coverage = ledger.coverage(db)
+                last, _, revision = ledger.sync_info(db)
+                revisions += revision
+                ranges.append(coverage)
+                missing = list(gaps(start, end, coverage))
+                overlap = [(a, b) for a, b in coverage if a < end and b > start]
+                has_rows = db.execute(
+                    "SELECT 1 FROM income_entry WHERE ledger=? AND time_ms>=? AND time_ms<? LIMIT 1",
+                    (ledger.identity, start, end),
+                ).fetchone() is not None
+                available = bool(overlap or has_rows)
+                state = "unavailable"
+                if available:
+                    state = "live" if ledger.online() and ledger.sync_state not in {"offline", "failed"} else "cached"
+                sources.append({
+                    "gateway": ledger.gateway, "source_account": ledger.account, "source": ledger.source,
+                    "data_state": state, "sync_state": ledger.sync_state, "sync_error": ledger.error,
+                    "last_sync_at": iso(last), "complete_in_scope": not missing,
+                    "coverage_start": iso(coverage[0][0]) if coverage else None,
+                    "coverage_end": iso(coverage[-1][1]) if coverage else None,
+                    "coverage_intervals": format_ranges(overlap), "missing_intervals": format_ranges(missing),
+                })
+                for left, right in missing:
+                    a, b = max(left, ledger.retention(now)), min(right, now)
+                    if a < b and a < now - 2 * ledger.config["interval_seconds"] * 1000:
+                        ledger.schedule(a, b)
+            if expected is not None and expected != [revisions, fingerprint]:
                 raise ValueError("INVALID_OR_STALE_CURSOR")
-            where = ["ledger=?", "time_ms>=?", "time_ms<?"]
-            args = [self.identity, start, end]
-            for field, key in (("contract", "contract"), ("income_type", "income_type"), ("asset", "asset")):
+            ids = [ledger.identity for ledger in ledgers]
+            marks = ",".join("?" for _ in ids)
+            # Recognize only the documented daily BFUSD payout. Campaigns and unrelated
+            # rewards never match, even if posted with the same currency and amount.
+            mirror = {
+                daily_key(row) for (raw,) in db.execute(
+                    f"""SELECT payload FROM income_entry WHERE ledger IN ({marks})
+                    AND time_ms>=? AND time_ms<?
+                    AND json_extract(payload,'$.extra.bfusd_daily_role')='credit'""",
+                    (*ids, start - DAY, end + DAY),
+                ) if (row := json.loads(raw))
+            }
+            where = [f"ledger IN ({marks})", "time_ms>=?", "time_ms<?"]
+            args = [*ids, start, end]
+            for key, field in (("contract", "contract"), ("asset", "asset")):
                 if query[key] is not None:
                     where.append(f"{field}=?")
                     args.append(query[key])
-            sql = f"SELECT payload FROM income_entry WHERE {' AND '.join(where)} ORDER BY time_ms,income_type,transaction_id"
-            if groups is None:
-                sql += " LIMIT ? OFFSET ?"
-                args.extend((query["limit"] + 1, offset))
-            records = (json.loads(row[0]) for row in db.execute(sql, args))
-            missing = list(gaps(start, end, coverage))
-            result = self.result(records, last, coverage, start, end, not missing, groups)
-            if groups is None:
-                items = result["items"]
-                result["next_cursor"] = (
-                    encode_cursor([start, end, offset + query["limit"], revision, fingerprint])
-                    if len(items) > query["limit"] else None
-                )
-                result["items"] = items[:query["limit"]]
-        now = now_ms()
-        for left, right in missing:
-            a, b = max(left, retention_floor(now)), min(right, now)
-            if a < b and a < now - 2 * self.config["interval_seconds"] * 1000:
-                self.schedule(a, b)
-        return result
+            data = db.execute(
+                f"SELECT payload FROM income_entry WHERE {' AND '.join(where)} "
+                "ORDER BY time_ms,ledger,income_type,transaction_id", args
+            )
+            def matching():
+                for (raw,) in data:
+                    row = public_income(json.loads(raw))
+                    if row["extra"].get("bfusd_daily_role") == "product" and daily_key(row) in mirror:
+                        continue
+                    if query["income_type"] not in (None, row["income_type"], row["original_income_type"]):
+                        continue
+                    if any(query[key] not in (None, row.get(key)) for key in (
+                        "original_income_type", "product_type", "product_id",
+                    )):
+                        continue
+                    yield row
 
-    def result(self, records, last, coverage, start, end, complete, groups):
-        overlaps = [(a, b) for a, b in coverage if a < end and b > start]
-        data = list(records) if groups is None else summarize(records, groups)
-        available = bool(overlaps or data)
-        result = {
-            "ok": True, "gateway": self.gateway,
-            "data_state": "live" if available and self.online() and self.sync_state not in {"offline", "failed"}
-            else "cached" if available else "unavailable",
-            "sync_state": self.sync_state, "sync_error": self.error,
-            "complete_in_scope": complete, "last_sync_at": iso(last),
-            "coverage_start": iso(coverage[0][0]) if coverage else None,
-            "coverage_end": iso(coverage[-1][1]) if coverage else None,
-            "coverage_intervals": [{"start": iso(a), "end_exclusive": iso(b)} for a, b in overlaps],
-            "missing_intervals": [{"start": iso(a), "end_exclusive": iso(b)} for a, b in gaps(start, end, overlaps)],
-            "start": iso(start), "end_exclusive": iso(end),
-        }
-        if groups is None:
-            return result | {"items": data, "next_cursor": None}
-        return result | {"groups": data}
+            if groups is None:
+                rows = list(islice(matching(), offset, offset + query["limit"] + 1))
+            else:
+                rows = summarize(matching(), groups)
+    else:
+        revisions = 0
+        if expected is not None:
+            raise ValueError("INVALID_OR_STALE_CURSOR")
+        for ledger in ledgers:
+            sources.append({"gateway": ledger.gateway, "source_account": ledger.account, "source": ledger.source,
+                            "data_state": "unavailable", "sync_state": ledger.sync_state,
+                            "sync_error": ledger.error, "complete_in_scope": False})
+    sources.extend({"gateway": name, "data_state": "unavailable", "sync_state": "unsupported",
+                    "sync_error": "INCOME_UNSUPPORTED", "complete_in_scope": False} for name in unsupported)
+    common = common_coverage(ranges) if len(ranges) == len(sources) else []
+    states = {source["data_state"] for source in sources}
+    state = "partial" if len(states) > 1 else next(iter(states), "unavailable")
+    result.update(
+        data_state=state, complete_in_scope=bool(sources) and all(s["complete_in_scope"] for s in sources),
+        coverage_start=iso(common[0][0]) if common else None, coverage_end=iso(common[-1][1]) if common else None,
+        coverage_intervals=format_ranges((a, b) for a, b in common if a < end and b > start),
+        missing_intervals=format_ranges(gaps(start, end, common)), sources=sources,
+        last_sync_at=min((s["last_sync_at"] for s in sources), default=None)
+        if sources and all(s.get("last_sync_at") for s in sources) else None,
+        sync_state=sources[0]["sync_state"] if len(sources) == 1 else "multiple_sources",
+        sync_error=next((s["sync_error"] for s in sources if s.get("sync_error")), None),
+    )
+    if groups is not None:
+        return result | {"groups": rows}
+    cursor = encode_cursor([start, end, offset + query["limit"], revisions, fingerprint]) if len(rows) > query["limit"] else None
+    return result | {"items": rows[:query["limit"]], "next_cursor": cursor}
+
+
+def format_ranges(ranges):
+    return [{"start": iso(a), "end_exclusive": iso(b)} for a, b in ranges]
+
+
+def common_coverage(ranges):
+    if not ranges:
+        return []
+    common = ranges[0]
+    for other in ranges[1:]:
+        common = intervals((max(a, c), min(b, d)) for a, b in common for c, d in other if a < d and c < b)
+    return common
 
 
 def summarize(records, groups):
@@ -384,18 +504,22 @@ def summarize(records, groups):
     with localcontext() as context:
         context.prec = 110
         for row in records:
-            key = tuple(row[DIMENSIONS[k]] for k in dimensions)
-            total = totals.setdefault(key, [Decimal(0), Decimal(0), Decimal(0), 0])
+            key = tuple(row.get(DIMENSIONS[k]) for k in dimensions)
+            total = totals.setdefault(key, [Decimal(0)] * 6 + [0])
             amount = Decimal(row["amount"])
             total[0 if amount >= 0 else 1] += amount
-            if row["income_type"] in {"FUNDING_FEE", "REALIZED_PNL", "COMMISSION"}:
-                total[2] += amount
-            total[3] += 1
+            for index, kinds in enumerate((TRADING, EARN, INTEREST, OTHER_INCOME), 2):
+                if row["income_type"] in kinds:
+                    total[index] += amount
+                    break
+            total[6] += 1
         return [dict(zip(dimensions, key)) | {
             "income_total": format(pos + neg, "f"), "positive_total": format(pos, "f"),
-            "negative_total": format(neg, "f"), "net_realized_trading_income": format(net, "f"),
+            "negative_total": format(neg, "f"), "net_realized_trading_income": format(trading, "f"),
+            "net_earn_income": format(earn, "f"), "net_interest_income": format(interest, "f"),
+            "net_other_income": format(other, "f"), "net_total_income": format(trading + earn + interest + other, "f"),
             "record_count": count,
-        } for key, (pos, neg, net, count) in sorted(totals.items(), key=lambda pair: str(pair[0]))]
+        } for key, (pos, neg, trading, earn, interest, other, count) in sorted(totals.items(), key=lambda pair: str(pair[0]))]
 
 
 def encode_cursor(data):
@@ -410,11 +534,12 @@ def query_parameters(filters, groups):
         return epoch_millis(date, round_up=True)
 
     try:
+        filter_keys = ("account", "contract", "income_type", "asset", "product_type", "product_id", "original_income_type")
         if not isinstance(filters, dict) or filters.keys() - {
-            "account", "contract", "income_type", "asset", "start", "end", "limit", "cursor",
+            *filter_keys, "start", "end", "limit", "cursor",
         }:
             raise ValueError
-        result = {key: filters.get(key) for key in ("account", "contract", "income_type", "asset")}
+        result = {key: filters.get(key) for key in filter_keys}
         if any(value is not None and (not isinstance(value, str) or not 0 < len(value) <= 100)
                for value in result.values()):
             raise ValueError
@@ -436,11 +561,11 @@ def query_parameters(filters, groups):
             end = parse(filters["end"]) if filters.get("end") is not None else now
             start = parse(filters["start"]) if filters.get("start") is not None else end - DAY
         limit = filters.get("limit", 100)
-        if type(limit) is not int or not 1 <= limit <= 200 or not 0 <= start < end <= now + 1000 or end-start > 366*DAY:
+        if type(limit) is not int or not 1 <= limit <= 200 or not 0 <= start < end or start > now + DAY or end-start > 366*DAY:
             raise ValueError
         if result["contract"] is not None and not result["contract"].endswith("_BINANCE.GLOBAL"):
             raise ValueError
-        if groups is not None and (not isinstance(groups, list) or len(groups) > 5
+        if groups is not None and (not isinstance(groups, list) or len(groups) > len(DIMENSIONS)
                                    or any(group not in DIMENSIONS for group in groups) or token):
             raise ValueError
         fingerprint = hashlib.sha256(json.dumps([result, start, end], sort_keys=True).encode()).hexdigest()

@@ -13,7 +13,7 @@ from vnpy.trader.event import EVENT_TIMER
 from vnpy.trader.gateway import BaseGateway
 
 from .time_semantics import rpc_record
-from .income import TYPES, query_parameters
+from .income import MARKET, TYPES, query_ledgers, query_parameters
 import sqlite3
 
 CONTROL_EVENT = "eCentralRead"
@@ -148,10 +148,23 @@ class CentralRpcEngine(RpcEngine):
         row = self.main_engine.runtime.status.rows.get(gateway)
         if row is None:
             raise ValueError("UNKNOWN_GATEWAY")
-        supported = row["kind"] == "binance_portfolio"
-        return {"supported": supported, "persistent": supported,
-                "supported_income_types": list(TYPES) if supported else [],
-                "preserves_other_types": supported}
+        kind = row["kind"]
+        products, sources = [], []
+        if kind == "binance_spot":
+            from .binance_income import SOURCES
+
+            sources = [source.name for source in SOURCES]
+            products = sorted({product for source in SOURCES for product in source.products})
+            types = sorted({income_type for source in SOURCES for income_type in source.types})
+        elif kind == "binance_portfolio":
+            sources, types = [MARKET], [*TYPES, "INTEREST_EXPENSE", "OTHER", "REBATE"]
+        else:
+            types = []
+        supported = bool(sources)
+        return {"supported": supported, "persistent": supported, "historical_query": supported,
+                "incremental_sync": supported, "complete_within_confirmed_source_intervals": supported,
+                "complete_account_ledger": False, "supported_income_types": types,
+                "supported_product_types": products, "sources": sources, "preserves_other_types": supported}
 
     def get_income_history(self, gateway, filters):
         return self.query_income(gateway, filters)
@@ -162,12 +175,20 @@ class CentralRpcEngine(RpcEngine):
         return self.query_income(gateway, filters, groups)
 
     def query_income(self, gateway, filters, groups=None):
-        if not self.get_income_capability(gateway)["supported"]:
+        gateways = [gateway] if isinstance(gateway, str) else gateway
+        if not isinstance(gateways, list) or not 1 <= len(gateways) <= 8 or not all(
+            isinstance(name, str) for name in gateways
+        ) or len(set(gateways)) != len(gateways):
+            return {"ok": False, "error": "INVALID_INCOME_GATEWAYS"}
+        runtime = self.main_engine.runtime
+        supported = [name for name in gateways if self.get_income_capability(name)["supported"]]
+        if not supported:
             return {"ok": False, "error": "INCOME_UNSUPPORTED", "gateway": gateway}
-        ledger = self.main_engine.runtime.income_ledgers.get(gateway)
+        ledgers = [ledger for name in supported for ledger in runtime.income_ledgers.get(name, [])]
+        missing = [name for name in gateways if not runtime.income_ledgers.get(name)]
         try:
-            if ledger is not None:
-                return ledger.query(filters, groups)
+            if ledgers:
+                return query_ledgers(ledgers, filters, groups, gateways, missing)
             query_parameters(filters, groups)
         except ValueError as exc:
             return {"ok": False, "error": str(exc) if str(exc).startswith(("INCOME_", "INVALID_"))

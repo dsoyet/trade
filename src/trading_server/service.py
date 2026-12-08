@@ -15,7 +15,7 @@ from .config import settings
 from .market_leases import MarketLeases
 from .safety import Policy
 from .status import Status
-from .income import IncomeLedger
+from .income import IncomeLedger, TYPES
 from .snapshots import SnapshotStore, snapshot_record
 from .time_semantics import rpc_record
 
@@ -158,9 +158,10 @@ class Runtime:
                     snapshots=self.snapshots,
                     ib_market_contracts=entry.get("ib_market_contracts", ()),
                 )
-                if entry["kind"] == "binance_portfolio":
+                if entry["kind"] in {"binance_portfolio", "binance_spot"}:
                     try:
-                        api_key = settings(cfg, entry).get("API Key")
+                        credential = settings(cfg, entry)
+                        api_key = credential.get("API Key")
                     except (OSError, ValueError):
                         api_key = None
                     if isinstance(api_key, str) and api_key:
@@ -170,10 +171,20 @@ class Runtime:
                                 "READY", "AUTHENTICATED_INITIALIZING",
                             }
 
-                        ledger = IncomeLedger(snapshot_path, entry["name"], api_key,
-                                              gateway.rest_api.income_page, income_online, logger, cfg)
-                        self.income_ledgers[entry["name"]] = ledger
-                        ledger.thread.start()
+                        if entry["kind"] == "binance_portfolio":
+                            ledgers = [IncomeLedger(snapshot_path, entry["name"], api_key,
+                                                    gateway.rest_api.income_page, income_online, logger, cfg,
+                                                    types=(*TYPES, "REBATE", "INTEREST_EXPENSE", "OTHER"))]
+                        elif credential.get("Server") == "REAL":
+                            from .binance_income import make_spot_ledgers
+
+                            ledgers = make_spot_ledgers(snapshot_path, entry["name"], api_key,
+                                                       gateway.rest_api, income_online, logger, cfg)
+                        else:
+                            ledgers = []
+                        self.income_ledgers[entry["name"]] = ledgers
+                        for ledger in ledgers:
+                            ledger.thread.start()
             self.main.event_engine.register(
                 "eCentralPositionsEnd", self.on_positions_end
             )
@@ -191,8 +202,7 @@ class Runtime:
         except BaseException:
             if self.order_rpc is not None:
                 self.order_rpc.close()
-            for ledger in self.income_ledgers.values():
-                ledger.close()
+            self.close_income_ledgers()
             if hasattr(self, "main"):
                 self.main.close()
             self.connect_pool.shutdown(wait=False, cancel_futures=True)
@@ -500,8 +510,7 @@ class Runtime:
         self.closed = True
         if self.order_rpc is not None:
             self.order_rpc.close()
-        for ledger in self.income_ledgers.values():
-            ledger.close()
+        self.close_income_ledgers()
         # Stop ingress first, then wait for finite connection jobs before closing gateways.
         self.rpc.close()
         self.connect_pool.shutdown(wait=True, cancel_futures=True)
@@ -514,3 +523,11 @@ class Runtime:
         self.persist()
         self.snapshots.close()
         self.lock.release()
+
+    def close_income_ledgers(self):
+        ledgers = [ledger for group in self.income_ledgers.values() for ledger in group]
+        for ledger in ledgers:
+            ledger.stopped.set()
+            ledger.wake.set()
+        for ledger in ledgers:
+            ledger.close()
