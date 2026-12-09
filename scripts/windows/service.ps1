@@ -150,7 +150,7 @@ function Prepare-Release {
     Push-Location -LiteralPath $data
     try {
         $versions = Invoke-Native $python @('-c',"import json, platform, importlib.metadata as m; from vnpy_ctp import CtpGateway; print(json.dumps(dict(python=platform.python_version(),vnpy=m.version('vnpy'),ctp=m.version('vnpy-ctp'))))")
-        if ($QmtLaunchConfig) { Invoke-Native $python @('-c','import cfquant, psutil, Crypto; assert cfquant.__version__ == "0.2.91"') | Out-Null }
+        if ($QmtLaunchConfig) { Invoke-Native $python @('-c','import cfquant, psutil, Crypto; assert tuple(map(int, cfquant.__version__.split(chr(46)))) == (0, 2, 91)') | Out-Null }
     } finally {
         Pop-Location
     }
