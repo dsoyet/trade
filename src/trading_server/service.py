@@ -243,6 +243,10 @@ class Runtime:
             tick = None
             received = None
         age = max(0.0, monotonic() - received[1]) if received else None
+        if (row["kind"] == "qmt" and tick is not None and tick.datetime is not None
+                and tick.datetime.utcoffset() is not None and age is not None):
+            # QMT can send a cached exchange tick immediately after a new subscription.
+            age = max(age, (datetime.now(timezone.utc) - tick.datetime).total_seconds())
         gateway = self.main.gateways.get(gateway_name)
         can_release = callable(getattr(gateway, "unsubscribe", None))
         if not row["network"] or not row["market_data_connected"] or row["state"] in {"DISABLED", "DISCONNECTED", "STOPPED"}:

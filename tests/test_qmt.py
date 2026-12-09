@@ -51,3 +51,18 @@ def test_qmt_explicit_china_source_time_and_market():
     assert security("000001.SZ") == ("000001", Exchange.SZSE)
     with pytest.raises(ValueError):
         security("000001.HK")
+
+
+def test_qmt_first_snapshot_establishes_market_before_first_lease():
+    gateway = QmtGateway(EventEngine(), "QMT_TEST")
+    ticks, states = [], []
+    gateway.on_tick = ticks.append
+    gateway.observe_state = lambda **value: states.append(value)
+    quote = {"600000.SH": {"time": 1796796000000, "lastPrice": 10}}
+    gateway.receive_quote(quote)
+    assert not gateway.market_online
+    assert ticks == []
+    gateway.receive_quote(quote, snapshot=True)
+    assert gateway.market_online
+    assert ticks[0].datetime.utcoffset().total_seconds() == 0
+    assert states == [{"market_data_connected": True}]

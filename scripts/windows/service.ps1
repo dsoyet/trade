@@ -71,7 +71,10 @@ function Set-PrivateAcl($Path, $ServiceRights, [switch]$Directory) {
         $sid = ([Security.Principal.NTAccount]::new($identity)).Translate([Security.Principal.SecurityIdentifier])
         $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid, $ServiceRights, $inherit, 'None', 'Allow'))
     }
-    Set-Acl -LiteralPath $Path -AclObject $acl
+    $sections = [Security.AccessControl.AccessControlSections]'Access,Owner'
+    if ((Get-Acl -LiteralPath $Path).GetSecurityDescriptorSddlForm($sections) -ne $acl.GetSecurityDescriptorSddlForm($sections)) {
+        Set-Acl -LiteralPath $Path -AclObject $acl
+    }
 }
 
 function Get-PinnedAsset($Url, $Digest, $Destination) {

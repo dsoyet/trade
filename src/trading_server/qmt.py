@@ -6,6 +6,7 @@ import math
 import re
 from datetime import datetime, timezone
 from decimal import Decimal
+from numbers import Real
 from pathlib import Path
 from socket import create_connection
 from threading import Event, RLock, Thread
@@ -45,7 +46,7 @@ def sides(offset_flag):
 
 
 def source_time(value):
-    if isinstance(value, (int, float)) and math.isfinite(value):
+    if isinstance(value, Real) and math.isfinite(value):
         seconds = value / 1000 if value >= 10**12 else value
         if 0 < seconds < 4102444800:
             return datetime.fromtimestamp(seconds, timezone.utc)
@@ -82,6 +83,7 @@ class QmtGateway(BaseGateway):
         self.trades = set()
         self.wanted = set()
         self.subscriptions = {}
+        self.market_online = False
         self.log = logging.getLogger(__name__)
         self.last_error = None
 
@@ -166,6 +168,7 @@ class QmtGateway(BaseGateway):
         with self.lock:
             trader, self.trader = self.trader, None
             subscriptions, self.subscriptions = self.subscriptions, {}
+            self.market_online = False
         for seq in subscriptions.values():
             try:
                 self.xtdata.unsubscribe_quote(seq)
@@ -213,6 +216,12 @@ class QmtGateway(BaseGateway):
         for code in self.symbols:
             if code not in self.contracts:
                 self.load_contract(code)
+        if self.symbols and not self.market_online:
+            try:
+                self.receive_quote(self.xtdata.get_full_tick(self.symbols[:1]), snapshot=True)
+            except Exception:
+                # A failed market probe must not invalidate fresh account and position snapshots.
+                self.observe_state(market_data_connected=False)
         self.last_confirmed = monotonic()
         self.last_error = None
         self.observe_state(account_initialized=True, positions_initialized=True,
@@ -307,10 +316,12 @@ class QmtGateway(BaseGateway):
             self.subscriptions[code] = seq
             self.receive_quote(self.xtdata.get_full_tick([code]))
 
-    def receive_quote(self, data):
+    def receive_quote(self, data, *, snapshot=False):
+        if not isinstance(data, dict):
+            return
         for code, payload in data.items():
             with self.lock:
-                if code not in self.wanted:
+                if code not in self.wanted and not snapshot:
                     continue
             row = payload[-1] if isinstance(payload, list) and payload else payload
             if not isinstance(row, dict):
@@ -330,6 +341,7 @@ class QmtGateway(BaseGateway):
                                    for n, value in enumerate((row.get(key) or [])[:5], 1) if value is not None})
                 self.on_tick(TickData(gateway_name=self.gateway_name, symbol=symbol, exchange=market,
                                       datetime=timestamp, **fields))
+                self.market_online = True
                 self.observe_state(market_data_connected=True)
             except (ValueError, TypeError):
                 continue
