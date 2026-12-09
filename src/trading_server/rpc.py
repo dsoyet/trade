@@ -67,6 +67,8 @@ class CentralRpcEngine(RpcEngine):
         self.server.register(self.release_market_data)
         self.server.register(self.query_history)
         self.server.register(self.get_trade_history_status)
+        self.server.register(self.get_gateway_capabilities)
+        self.server.register(self.preview_qmt_intent)
         self.server.register(self.track_trade_history)
         self.server.register(self.connect_gateway)
         self.server.register(self.wake_clients)
@@ -143,6 +145,59 @@ class CentralRpcEngine(RpcEngine):
 
     def get_server_status(self):
         return self.main_engine.runtime.snapshot()
+
+    def get_gateway_capabilities(self, gateway_name):
+        runtime = self.main_engine.runtime
+        row = runtime.snapshot()["gateways"].get(gateway_name)
+        if row is None:
+            raise ValueError("UNKNOWN_GATEWAY")
+        if row["kind"] != "qmt":
+            return {}
+        return {"asset_classes": ["stock", "ETF"], "order_types": ["LIMIT"],
+                "time_in_force": ["DAY"], "post_only": False, "reduce_only": False,
+                "order_preview": True, "cancel_preview": True,
+                "trading_enabled": runtime.policy.allow_trading and runtime.entry(gateway_name).get("enable_trading", False),
+                "trading_ready": row.get("trading_ready", False),
+                "native_order_events": "available_unverified", "native_trade_events": "available_unverified",
+                "history_intervals": ["1m", "1d"], "quantity_unit": "shares"}
+
+    def preview_qmt_intent(self, action, payload):
+        from vnpy.trader.constant import Direction, Exchange, Offset, OrderType
+        from vnpy.trader.object import OrderRequest
+        from .order_rpc import decimal
+
+        def build():
+            runtime = self.main_engine.runtime
+            gateway_name = payload["gateway"]
+            row = runtime.status.snapshot()[gateway_name]
+            gateway = runtime.main.gateways[gateway_name]
+            if row["kind"] != "qmt" or row["state"] != "READY" or payload["account"] != gateway.source_account:
+                raise PermissionError("QMT_GATEWAY_OR_ACCOUNT_NOT_READY")
+            if action == "permissions":
+                return {"valid": True, "can_submit": False}
+            if action == "cancel":
+                order = runtime.main.get_order(payload["vt_orderid"])
+                if order is None or order.gateway_name != gateway_name or not order.is_active():
+                    raise ValueError("ACTIVE_ORDER_NOT_FOUND")
+                return {"valid": True, "action": action, "vt_symbol": order.vt_symbol, "can_submit": False}
+            if action != "submit" or payload["order_type"] != "LIMIT":
+                raise ValueError("QMT_CASH_LIMIT_ORDER_REQUIRED")
+            req = OrderRequest(payload["symbol"], Exchange[payload["exchange"]], Direction[payload["direction"]],
+                               OrderType.LIMIT, decimal(payload["volume"]), decimal(payload["price"]),
+                               Offset[payload["offset"]])
+            contract = runtime.main.get_contract(req.vt_symbol)
+            if contract is None or contract.gateway_name != gateway_name:
+                raise ValueError("CONTRACT_UNAVAILABLE")
+            prepared = gateway.prepare_order(req)
+            return {"valid": True, "action": action, "vt_symbol": req.vt_symbol, "can_submit": False,
+                    "price": str(req.price), "shares": prepared["volume"],
+                    "notional": format(req.price * req.volume, "f"), "currency": "CNY",
+                    "unconfirmed": ["broker_acceptance", "fees", "broker_lot_and_price_bands"]}
+
+        try:
+            return self.read_on_event_thread(build)
+        except (ValueError, PermissionError, KeyError, TypeError, AttributeError):
+            return {"valid": False, "can_submit": False, "error": "QMT_PREVIEW_REJECTED"}
 
     def get_income_capability(self, gateway):
         row = self.main_engine.runtime.status.rows.get(gateway)

@@ -364,6 +364,8 @@ class Runtime:
                 ):
                     if field in entry:
                         setting[field] = entry[field]
+            if entry["kind"] == "qmt":
+                setting["enable_trading"] = self.policy.allow_trading and entry.get("enable_trading", False)
             self.main.gateways[name].source_account = (
                 setting.get("用户名")
                 if entry["kind"] == "ctp"

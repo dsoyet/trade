@@ -6,6 +6,9 @@ param(
     [ValidatePattern('^[0-9a-f]{40}$')][string]$Revision,
     [string]$EncryptedSettings,
     [string]$WheelHouse,
+    [string]$QmtLaunchConfig,
+    [string]$QmtWheelHouse,
+    [switch]$Offline,
     [string]$ProjectGitConfig,
     [string]$ListenAddress = '127.0.0.1',
     [string]$AllowedPeer,
@@ -126,13 +129,28 @@ function Prepare-Release {
             Invoke-Native $uv @('pip','sync','--offline','--no-index','--no-build','--require-hashes',
                                 '--find-links',$WheelHouse,'--python',$python,$req) | Out-Null
         } else {
-            Invoke-Native $uv @('sync','--project',$source,'--python',$pythonVersion,'--locked','--no-dev','--extra','ctp','--no-install-project','--no-build') | Out-Null
+            $sync = @('sync','--project',$source,'--python',$pythonVersion,'--locked','--no-dev','--extra','ctp','--no-install-project','--no-build')
+            if ($Offline) { $sync += '--offline' }
+            Invoke-Native $uv $sync | Out-Null
         }
+    }
+    if ($QmtLaunchConfig) {
+        if (!(Test-Path -LiteralPath $QmtLaunchConfig -PathType Leaf) -or !$QmtWheelHouse) { throw 'QMT launch configuration and verified wheelhouse are required' }
+        $manifest = Get-Content -LiteralPath (Join-Path $QmtWheelHouse 'sha256.json') -Raw | ConvertFrom-Json
+        $wheels = @(foreach ($pattern in 'cfquant-0.2.91-*.whl','psutil-*.whl','pycryptodome-*.whl') {
+            $matches = @($manifest | Where-Object { $_.Name -like $pattern -and $_.Name -match '^[a-zA-Z0-9_.-]+$' })
+            if ($matches.Count -ne 1) { throw 'Expected one pinned QMT dependency wheel' }
+            $wheel = Join-Path $QmtWheelHouse $matches[0].Name
+            if ((Get-FileHash -LiteralPath $wheel).Hash -ne $matches[0].SHA256) { throw 'QMT wheel SHA-256 mismatch' }
+            $wheel
+        })
+        Invoke-Native $uv (@('pip','install','--python',$python,'--offline','--no-index','--no-deps') + $wheels) | Out-Null
     }
     New-Item -ItemType Directory -Path (Join-Path $data '.vntrader') -Force | Out-Null
     Push-Location -LiteralPath $data
     try {
         $versions = Invoke-Native $python @('-c',"import json, platform, importlib.metadata as m; from vnpy_ctp import CtpGateway; print(json.dumps(dict(python=platform.python_version(),vnpy=m.version('vnpy'),ctp=m.version('vnpy-ctp'))))")
+        if ($QmtLaunchConfig) { Invoke-Native $python @('-c','import cfquant, psutil, Crypto; assert cfquant.__version__ == "0.2.91"') | Out-Null }
     } finally {
         Pop-Location
     }
@@ -258,7 +276,7 @@ try {
             Copy-Item -LiteralPath $EncryptedSettings -Destination $encrypted -Force
         }
         if (!(Test-Path -LiteralPath $encrypted)) { throw 'CTP settings must be supplied as an encrypted SOPS file' }
-        $plan = [ordered]@{ node='trading-cn'; revision=$Revision; versions=$versions; config_version=1; listen=$ListenAddress; peer=$AllowedPeer }
+        $plan = [ordered]@{ node='trading-cn'; revision=$Revision; versions=$versions; config_version=1; listen=$ListenAddress; peer=$AllowedPeer; qmt_launch_config=$QmtLaunchConfig }
     }
 
     $old = if (Test-Path -LiteralPath $current) { Get-Content -LiteralPath $current -Raw | ConvertFrom-Json }
@@ -270,6 +288,11 @@ try {
             logging=@{level='INFO';console=$false;directory=$logs}
             rpc=@{ rep="tcp://$($plan.listen):4101"; pub="tcp://$($plan.listen):4102" }
             gateways=@(@{name='CTP_LIVE';kind='ctp';enabled=$true;auto_connect=$true;enable_trading=$false;setting_file=$encrypted;setting_sops=$true})
+        }
+        if ($plan.qmt_launch_config) {
+            $qmtFile = Join-Path $configDir 'qmt-junzhi.json'
+            Write-JsonFile $qmtFile @{launch_config=$plan.qmt_launch_config; symbols=@('600000.SH','511360.SH','000001.SZ')}
+            $cfg.gateways += @{name='QMT_JUNZHI_LIVE';kind='qmt';enabled=$true;auto_connect=$true;enable_trading=$false;setting_file=$qmtFile}
         }
         Write-JsonFile $config $cfg
         Write-ServiceXml $Revision
@@ -298,7 +321,7 @@ try {
         if ($old -and ($old.revision -ne $Revision -or $old.listen -ne $plan.listen -or $old.peer -ne $plan.peer)) {
             Write-JsonFile $previous $old
         }
-        $record = [ordered]@{node=$plan.node;revision=$Revision;versions=$plan.versions;config_version=$plan.config_version;listen=$plan.listen;peer=$plan.peer;deployed_at=[DateTime]::UtcNow.ToString('o');service='Running';result='success'}
+        $record = [ordered]@{node=$plan.node;revision=$Revision;versions=$plan.versions;config_version=$plan.config_version;listen=$plan.listen;peer=$plan.peer;qmt_launch_config=$plan.qmt_launch_config;deployed_at=[DateTime]::UtcNow.ToString('o');service='Running';result='success'}
         Write-JsonFile $current $record
         Write-JsonFile (Join-Path $deployment 'last-attempt.json') $record
         $management = Join-Path (Join-Path $releases $Revision) 'scripts\windows\service.ps1'

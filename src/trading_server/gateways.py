@@ -131,6 +131,7 @@ def gateway_class(kind):
         "binance_linear": ("vnpy_binance", "BinanceLinearGateway", "binance"),
         "binance_portfolio": (".binance_portfolio", "BinancePortfolioGateway", "binance"),
         "mock": (".mock", "MockGateway", None),
+        "qmt": (".qmt", "QmtGateway", None),
     }[kind]
     try:
         return getattr(import_module(module, __package__), name)
@@ -249,6 +250,10 @@ def instrument(gateway, kind, status, policy, collision_check, position_complete
     if kind == "binance_portfolio":
         gateway.policy = policy
         gateway.central_status = lambda: status.snapshot()[name]
+    if kind == "qmt":
+        gateway.observe_state = update
+        gateway.complete_positions = lambda seen: position_complete(name, seen)
+        gateway.snapshots = snapshots
     log = gateway.write_log
     gateway.write_log = lambda message: log(policy.redact(message))
     collector = local()
@@ -294,6 +299,8 @@ def instrument(gateway, kind, status, policy, collision_check, position_complete
                 )
             if kind.startswith("binance") and hasattr(data, "accountid"):
                 data.source_currency = getattr(data, "quote_currency", data.accountid)
+            elif kind == "qmt":
+                data.source_currency = getattr(data, "source_currency", None)
             elif kind == "ib" and hasattr(data, "accountid"):
                 data.source_currency = data.accountid.rsplit(".", 1)[-1]
             elif event_method == "on_account":

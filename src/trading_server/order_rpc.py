@@ -1,4 +1,4 @@
-"""Authenticated local RPC for Portfolio orders. Native read RPC stays separate."""
+"""Authenticated local order RPC. Native read RPC stays separate."""
 
 from contextlib import closing
 from datetime import datetime, timezone
@@ -93,7 +93,7 @@ class OrderRpc:
         candidate = self.cfg.get("venues", {}).get(gateway)
         if candidate is None or candidate["account"] != account:
             raise PermissionError("GATEWAY_OR_ACCOUNT_FORBIDDEN")
-        if self.runtime.entry(gateway)["kind"] != "binance_portfolio":
+        if self.runtime.entry(gateway)["kind"] not in {"binance_portfolio", "qmt"}:
             raise PermissionError("GATEWAY_UNSUPPORTED")
         return candidate
 
@@ -126,15 +126,22 @@ class OrderRpc:
             normalized[name] = value
         if cancel:
             return normalized
+        try:
+            qmt = self.runtime.entry(payload["gateway"])["kind"] == "qmt"
+        except (KeyError, StopIteration):
+            raise PermissionError("GATEWAY_OR_ACCOUNT_FORBIDDEN") from None
         if payload["direction"] not in {"LONG", "SHORT"} or payload["offset"] not in {"OPEN", "CLOSE"}:
             raise ValueError("UNSUPPORTED_DIRECTION_OR_OFFSET")
-        if payload["order_type"] != "LIMIT" or payload["time_in_force"] not in {"GTC", "GTX"}:
+        if (payload["order_type"] != "LIMIT" or
+                payload["time_in_force"] not in ({"DAY"} if qmt else {"GTC", "GTX"})):
             raise ValueError("UNSUPPORTED_ORDER_TYPE_OR_TIME_IN_FORCE")
         if any(type(payload[key]) is not bool for key in ("post_only", "reduce_only")):
             raise ValueError("BOOLEAN_REQUIRED")
         if payload["post_only"] != (payload["time_in_force"] == "GTX"):
             raise ValueError("POST_ONLY_REQUIRES_GTX")
-        if payload["reduce_only"] != (payload["offset"] == "CLOSE"):
+        if qmt and (payload["reduce_only"] or payload["post_only"]):
+            raise ValueError("QMT_ORDER_FLAGS_UNSUPPORTED")
+        if not qmt and payload["reduce_only"] != (payload["offset"] == "CLOSE"):
             raise ValueError("CLOSE_REQUIRES_REDUCE_ONLY")
         return normalized | {key: format(decimal(payload[key]).normalize(), "f") for key in ("price", "volume")} | {
             key: payload[key] for key in ("post_only", "reduce_only")
@@ -159,6 +166,29 @@ class OrderRpc:
         if order["vt_symbol"] not in permission["limits"]["symbols"]:
             raise PermissionError("CONTRACT_FORBIDDEN")
         native_symbol, exchange = order["vt_symbol"].rsplit(".", 1)
+        if self.runtime.entry(order["gateway"])["kind"] == "qmt":
+            contract = self.runtime.main.get_contract(order["vt_symbol"])
+            if contract is None or contract.gateway_name != order["gateway"]:
+                raise ValueError("CONTRACT_UNAVAILABLE")
+            price, volume = (decimal(order[key]) for key in ("price", "volume"))
+            notional = price * volume
+            if volume > decimal(permission["limits"]["max_volume"]) or notional > decimal(permission["limits"]["max_notional"]):
+                raise PermissionError("ORDER_LIMIT_EXCEEDED")
+            req = OrderRequest(native_symbol, Exchange(exchange), Direction[order["direction"]],
+                               OrderType.LIMIT, volume, price, Offset[order["offset"]])
+            if req.direction == Direction.SHORT:
+                positions = self.runtime.snapshots.view(order["gateway"], "positions")
+                available = sum(Decimal(str(item["volume"])) - Decimal(str(item["frozen"]))
+                                for item in positions["items"] if item["vt_symbol"] == order["vt_symbol"])
+                if positions["state"] != "live" or volume > available:
+                    raise PermissionError("QMT_SELLABLE_POSITION_INSUFFICIENT")
+            return gate, gate.prepare_order(req), {
+                "contract": {"vt_symbol": contract.vt_symbol, "multiplier": "1", "quantity_unit": "shares",
+                             "price_tick": str(contract.pricetick), "quantity_step": "1"},
+                "notional": format(notional, "f"), "notional_asset": "CNY", "margin_estimate": None,
+                "fee_estimate": None, "checks": {"permission": True, "contract_rules": True, "local_limits": True},
+                "unconfirmed": ["broker_acceptance", "fee", "broker_lot_and_price_bands"],
+            }
         contract = gate.get_contract_by_symbol(native_symbol)
         if exchange != "GLOBAL" or contract is None or contract.product != Product.SWAP:
             raise ValueError("UM_PERPETUAL_REQUIRED")
@@ -193,7 +223,16 @@ class OrderRpc:
         evidence = json.loads(row["evidence"])
         key = evidence.get("order_key")
         status = row["status"]
-        if key and status not in FINAL:
+        if key and status not in FINAL and hasattr(gate, "reconcile_intent"):
+            update = gate.reconcile_intent(key, row["action"])
+            if update is not None:
+                status, vt_orderid = update
+                evidence.update(vt_orderid=vt_orderid)
+                if status != row["status"]:
+                    db.execute("UPDATE intents SET status=?, evidence=? WHERE id=?",
+                               (status, canonical(evidence), row["id"]))
+                    self.audit(db, row["actor"], row["action"], dict(row), status, row["id"])
+        elif key and status not in FINAL:
             with gate.record_lock:
                 exchange = gate.records["orders"].get(key, {}).copy()
                 uncertain = key in gate.uncertain
@@ -253,6 +292,7 @@ class OrderRpc:
     def execute(self, actor, scopes, expires, action, payload, order, permission, approval):
         digest = sha256(canonical([action, order["gateway"], order["account"], order["client_order_id"]]).encode()).hexdigest()
         gate = self.runtime.main.gateways[order["gateway"]]
+        qmt = hasattr(gate, "reconcile_intent")
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             existing = db.execute("SELECT * FROM intents WHERE id=?", (digest,)).fetchone()
@@ -268,8 +308,8 @@ class OrderRpc:
                 raise PermissionError("TRADING_RATE_LIMIT")
             if action == "submit":
                 gate, params, checks = self.prepare(order, permission)
-                venue_id = "ct" + digest[:28]
-                key = params["symbol"] + ":" + venue_id
+                venue_id = "ct" + digest[:20 if qmt else 28]
+                key = venue_id if qmt else params["symbol"] + ":" + venue_id
             else:
                 row = self.runtime.status.snapshot()[order["gateway"]]
                 if row["state"] != "READY" or not row["account_initialized"]:
@@ -280,7 +320,7 @@ class OrderRpc:
                 if native.vt_symbol not in permission["limits"]["symbols"]:
                     raise PermissionError("CONTRACT_FORBIDDEN")
                 key, checks = native.orderid, {"owned_gateway_account": True, "active_order": True}
-            evidence = {"order_key": key, "vt_orderid": order["gateway"] + "." + key,
+            evidence = {"order_key": key, "vt_orderid": (None if qmt and action == "submit" else order["gateway"] + "." + key),
                         "gateway_received": False, "checks": checks.get("checks", checks)}
             db.execute("INSERT INTO intents VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                        (digest, action, actor, order["gateway"], order["account"], order["client_order_id"],

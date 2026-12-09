@@ -5,7 +5,7 @@ import re
 import subprocess
 from pathlib import Path
 
-KINDS = {"ctp", "binance_spot", "binance_linear", "binance_portfolio", "ib", "mock"}
+KINDS = {"ctp", "binance_spot", "binance_linear", "binance_portfolio", "ib", "mock", "qmt"}
 
 
 def load(path):
@@ -35,6 +35,8 @@ def load(path):
         raise ValueError("REQ and PUB must use different addresses")
     gateways = cfg.setdefault("gateways", [])
     names = set()
+    if sum(gateway.get("kind") == "qmt" and gateway.get("enabled", False) for gateway in gateways) > 1:
+        raise ValueError("QMT SDK requires one enabled local bridge per Trading Server process")
     for gateway in gateways:
         name = gateway["name"]
         if not re.fullmatch("[A-Z][A-Z0-9_]{0,47}", name) or name in names:
@@ -42,6 +44,9 @@ def load(path):
         names.add(name)
         if gateway["kind"] not in KINDS:
             raise ValueError("Unsupported gateway kind")
+        if (gateway["kind"] == "qmt" and gateway.get("enable_trading") and cfg.get("allow_trading")
+                and not (cfg.get("transactional_rpc") or cfg.get("order_rpc"))):
+            raise ValueError("QMT live trading requires an existing signed transaction interface")
         for key in ("enabled", "auto_connect", "enable_trading", "setting_sops"):
             if type(gateway.get(key, False)) is not bool:
                 raise ValueError(f"{key} must be boolean")

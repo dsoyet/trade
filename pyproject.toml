@@ -8,6 +8,9 @@ dependencies = ["vnpy==4.5.0", "vnpy-rpcservice==1.1.0", "filelock>=3.20,<4", "h
 ctp = ["vnpy-ctp==6.7.11.4"]
 ib = ["vnpy-ib==10.45.1.0", "ibapi==10.45.1"]
 binance = ["vnpy-binance==2026.8.5"]
+qmt = [
+    "cfquant ; sys_platform == 'win32'",
+]
 
 [project.scripts]
 trading-server = "trading_server.cli:main"
@@ -19,6 +22,7 @@ build-backend = "hatchling.build"
 
 [tool.uv.sources]
 ibapi = { url = "https://simulation.vnpy.com/packages/ibapi-10.45.1-py3-none-any.whl" }
+cfquant = { git = "https://github.com/dsoyet/cfquant.git", rev = "f1540c86ec315ab09afbd07e8403c537515e22a8" }
 
 [tool.hatch.build]
 exclude = ["/src/trading_server/portfolio_trade_probe.py"]
