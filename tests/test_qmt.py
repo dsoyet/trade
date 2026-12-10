@@ -7,12 +7,14 @@ from vnpy.event import EventEngine
 from vnpy.trader.constant import Direction, Exchange, Offset, OrderType, Status
 from vnpy.trader.object import OrderRequest
 
+from trading_server.executions import ExecutionJournal
 from trading_server.qmt import QmtGateway, security, source_time
 
 
-def test_qmt_order_uses_offset_and_keeps_broker_identifier():
+def test_qmt_order_uses_offset_and_keeps_broker_identifier(tmp_path):
     gateway = QmtGateway(EventEngine(), "QMT_TEST")
     gateway.account_id = "sample"
+    gateway.journal = ExecutionJournal(tmp_path / "oms.sqlite3", gateway.gateway_name)
     emitted = []
     gateway.on_order = emitted.append
     row = SimpleNamespace(m_strAccountID="sample", order_sysid="0000012345", stock_code="600000.SH",
@@ -30,6 +32,47 @@ def test_qmt_order_uses_offset_and_keeps_broker_identifier():
     row.order_status = 50
     gateway.receive_order(row)
     assert emitted[-1].status == Status.CANCELLED
+
+
+def test_qmt_normalized_native_trade_is_deduplicated_across_ingestion_and_restart(tmp_path):
+    gateway = QmtGateway(EventEngine(), "QMT_TEST")
+    gateway.account_id = "sample"
+    database = tmp_path / "oms.sqlite3"
+    gateway.journal = ExecutionJournal(database, gateway.gateway_name)
+    emitted = []
+    gateway.on_trade = emitted.append
+    row = SimpleNamespace(account_id="sample", order_sysid="o1", traded_id="t1", stock_code="511360.SH",
+                          offset_flag=49, traded_price=114.27, traded_volume=100, traded_time="20261210114100")
+    gateway.receive_trade(row, pushed=True)
+    gateway.receive_trade(row)
+    assert gateway.native_events == {"trade"}
+    assert len(emitted) == 1
+    saved = ExecutionJournal(database, "QMT_TEST").history("trades", "sample")
+    assert len(saved) == 1
+    assert saved[0].datetime == datetime(2026, 12, 10, 3, 41, tzinfo=timezone.utc)
+    assert saved[0].source_account == "sample"
+    assert saved[0].orderid == "SSE:o1"
+    assert saved[0].commission is None
+
+
+def test_qmt_complete_activity_replacement_keeps_history_and_does_not_fabricate_cancel(tmp_path):
+    gateway = QmtGateway(EventEngine(), "QMT_TEST")
+    gateway.account_id = "sample"
+    gateway.journal = ExecutionJournal(tmp_path / "oms.sqlite3", gateway.gateway_name)
+    row = SimpleNamespace(account_id="sample", order_sysid="o1", stock_code="600000.SH",
+                          offset_flag=48, order_status=50, price_type=11, price=10,
+                          order_volume=100, traded_volume=0, order_time="20261210114100", order_remark="")
+    order = gateway.receive_order(row)
+    journal = gateway.journal
+    before_close = datetime(2026, 12, 10, 6, 59, tzinfo=timezone.utc)
+    assert journal.current_orders(before_close) == []
+    journal.replace_active([order], float("inf"), complete=True)
+    journal.replace_active([], float("inf"), complete=False)
+    assert journal.current_orders(before_close) == [order]
+    assert journal.current_orders(datetime(2026, 12, 10, 7, 1, tzinfo=timezone.utc)) == []
+    journal.replace_active([], float("inf"), complete=True)
+    assert journal.current_orders(before_close) == []
+    assert journal.history("orders", "sample")[0].status == Status.NOTTRADED
 
 
 def test_qmt_rejects_fractional_shares_and_disconnected_trading():

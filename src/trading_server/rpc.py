@@ -46,7 +46,7 @@ class CentralRpcEngine(RpcEngine):
 
             def read(getter=getter):
                 return self.read_on_event_thread(
-                    lambda: deepcopy([rpc_record(item) for item in getattr(self.main_engine, getter)()])
+                    lambda: deepcopy([rpc_record(item) for item in self.table_rows(getter.removeprefix("get_all_"))])
                 )
 
             read.__name__ = getter
@@ -133,8 +133,7 @@ class CentralRpcEngine(RpcEngine):
                     name: deepcopy(
                         [
                             rpc_record(v)
-                            for v in getattr(self.main_engine, "get_all_" + name)()
-                            if v.gateway_name == gateway_name
+                            for v in self.table_rows(name, gateway_name)
                         ]
                     )
                     for name in TABLES
@@ -142,6 +141,18 @@ class CentralRpcEngine(RpcEngine):
             )
 
         return self.read_on_event_thread(capture)
+
+    def table_rows(self, table, gateway_name=None):
+        readers = {name: gate.execution_view for name, gate in self.main_engine.gateways.items()
+                   if hasattr(gate, "execution_view") and table in {"orders", "active_orders", "trades"}
+                   and (gateway_name is None or name == gateway_name)}
+        if gateway_name in readers:
+            return readers[gateway_name](table)
+        rows = [row for row in getattr(self.main_engine, "get_all_" + table)()
+                if row.gateway_name not in readers and (gateway_name is None or row.gateway_name == gateway_name)]
+        for view in readers.values():
+            rows.extend(view(table))
+        return rows
 
     def get_server_status(self):
         return self.main_engine.runtime.snapshot()
@@ -156,9 +167,12 @@ class CentralRpcEngine(RpcEngine):
         return {"asset_classes": ["stock", "ETF"], "order_types": ["LIMIT"],
                 "time_in_force": ["DAY"], "post_only": False, "reduce_only": False,
                 "order_preview": True, "cancel_preview": True,
-                "trading_enabled": runtime.policy.allow_trading and runtime.entry(gateway_name).get("enable_trading", False),
+                "trading_enabled": runtime.gateway_policies[gateway_name].allow_trading
+                and runtime.entry(gateway_name).get("enable_trading", False),
                 "trading_ready": row.get("trading_ready", False),
-                "native_order_events": "available_unverified", "native_trade_events": "available_unverified",
+                **{f"native_{kind}_events": "observed" if kind in getattr(
+                    runtime.main.gateways.get(gateway_name), "native_events", ()
+                ) else "available_unverified" for kind in ("order", "trade")},
                 "history_intervals": ["1m", "1d"], "quantity_unit": "shares"}
 
     def preview_qmt_intent(self, action, payload):
@@ -176,7 +190,8 @@ class CentralRpcEngine(RpcEngine):
             if action == "permissions":
                 return {"valid": True, "can_submit": False}
             if action == "cancel":
-                order = runtime.main.get_order(payload["vt_orderid"])
+                order = next((item for item in gateway.execution_view("active_orders")
+                              if item.vt_orderid == payload["vt_orderid"]), None)
                 if order is None or order.gateway_name != gateway_name or not order.is_active():
                     raise ValueError("ACTIVE_ORDER_NOT_FOUND")
                 return {"valid": True, "action": action, "vt_symbol": order.vt_symbol, "can_submit": False}
@@ -292,6 +307,14 @@ class CentralRpcEngine(RpcEngine):
             "scope": row.get("trade_history_scope"),
             "symbols": symbols,
         }
+        if row["kind"] == "qmt":
+            result.update(sync_complete=row.get("trade_history_sync_complete", False),
+                          trading_day=row.get("trade_history_trading_day"),
+                          last_sync_at=row.get("trade_history_synced_at"),
+                          native_cross_day_query=False, local_history_persistent=True)
+            if vt_symbol is not None:
+                result["symbol"] = {"state": result["state"], "synchronized": result["sync_complete"]}
+            return result
         if vt_symbol is not None:
             result["symbol"] = (symbols or {}).get(vt_symbol, {
                 "state": "not_tracked" if symbols is not None else "coverage_not_reported",

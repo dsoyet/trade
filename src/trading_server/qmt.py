@@ -4,7 +4,7 @@ import json
 import logging
 import math
 import re
-from datetime import datetime, timezone
+from datetime import date, datetime, time, timezone
 from decimal import Decimal
 from numbers import Real
 from pathlib import Path
@@ -17,6 +17,7 @@ from vnpy.trader.constant import Direction, Exchange, Interval, Offset, OrderTyp
 from vnpy.trader.gateway import BaseGateway
 from vnpy.trader.object import AccountData, BarData, ContractData, OrderData, PositionData, TickData, TradeData
 
+from .executions import ExecutionJournal
 from .snapshots import snapshot_record
 
 CHINA = ZoneInfo("Asia/Shanghai")
@@ -62,6 +63,17 @@ def amount(value):
     return float(value)
 
 
+def source_day(row, value, names):
+    for name in names:
+        raw = getattr(row, name, None)
+        if raw:
+            try:
+                return date.fromisoformat(str(raw).strip())
+            except ValueError:
+                continue
+    return value.astimezone(CHINA).date() if value else None
+
+
 class QmtGateway(BaseGateway):
     default_name = "QMT"
     default_setting = {"launch_config": "", "symbols": "", "enable_trading": False}
@@ -80,10 +92,12 @@ class QmtGateway(BaseGateway):
         self.last_confirmed = 0.0
         self.contracts = {}
         self.orders = {}
-        self.trades = set()
+        self.trades = {}
+        self.native_events = set()
         self.wanted = set()
         self.subscriptions = {}
         self.market_online = False
+        self.order_lots = {}
         self.log = logging.getLogger(__name__)
         self.last_error = None
 
@@ -92,7 +106,7 @@ class QmtGateway(BaseGateway):
             return
         from cfquant import QmtInnerApi, configure, get_client, xtdata
         from cfquant.xttrader import XtQuantTrader, XtQuantTraderCallback
-        from cfquant.xttype import StockAccount
+        from cfquant.xttype import StockAccount, XtOrder, XtTrade
 
         cfg = json.loads(Path(setting["launch_config"]).read_text(encoding="utf-8"))
         identity = cfg["identity"]
@@ -100,6 +114,13 @@ class QmtGateway(BaseGateway):
             raise ValueError("QMT_STOCK_ACCOUNT_REQUIRED")
         self.account_id = str(identity["account_id"])
         self.source_account = self.account_id
+        self.journal = ExecutionJournal(self.snapshots.path, self.gateway_name)
+        self.orders = {item.orderid: item for item in sorted(
+            self.journal.history("orders", self.account_id), key=lambda item: item.trading_day or ""
+        )}
+        self.trades = {(item.trading_day, item.tradeid): item
+                       for item in self.journal.history("trades", self.account_id)}
+        self.order_type, self.trade_type = XtOrder, XtTrade
         self.port = int(cfg["port"])
         if not 0 < self.port < 65536 or not cfg["token"]:
             raise ValueError("QMT_INVALID_BACKEND_CONFIG")
@@ -110,6 +131,11 @@ class QmtGateway(BaseGateway):
         self.symbols = configured.split() if isinstance(configured, str) else list(configured)
         for code in self.symbols:
             security(code)
+        self.order_lots = setting.get("order_lots", {})
+        if not isinstance(self.order_lots, dict) or any(
+            code not in self.symbols or type(lot) is not int or lot < 1 for code, lot in self.order_lots.items()
+        ):
+            raise ValueError("QMT_INVALID_ORDER_LOT")
         configure(host="127.0.0.1", port=self.port, token=cfg["token"],
                   bridge_id=identity["bridge_id"], transport="center", timeout=8)
         self.inner = QmtInnerApi(account_id=self.account_id, account_type="STOCK")
@@ -118,11 +144,11 @@ class QmtGateway(BaseGateway):
         class Callback(XtQuantTraderCallback):
             def on_stock_order(self, order):
                 if getattr(self, "owner", None) is gateway.trader:
-                    gateway.receive_order(order)
+                    gateway.receive_order(order, pushed=True)
 
             def on_stock_trade(self, trade):
                 if getattr(self, "owner", None) is gateway.trader:
-                    gateway.receive_trade(trade)
+                    gateway.receive_trade(trade, pushed=True)
 
         def make_trader():
             callback = Callback()
@@ -159,6 +185,8 @@ class QmtGateway(BaseGateway):
                                        account_initialized=False, positions_initialized=False,
                                        orders_initialized=False, trades_initialized=False,
                                        market_data_connected=False, trading_ready=False,
+                                       trade_history_state="not_synchronized",
+                                       trade_history_sync_complete=False,
                                        error_code="QMT_MODEL_OR_ACCOUNT_UNAVAILABLE" if backend else "QMT_BACKEND_OFFLINE")
                 self.disconnect()
             self.stop_event.wait(4)
@@ -181,17 +209,21 @@ class QmtGateway(BaseGateway):
                 pass
 
     def refresh(self):
+        requested_at = monotonic()
+        synced_at = datetime.now(CHINA)
+        day = synced_at.date().isoformat()
         assets = self.inner.trade.get_trade_detail_data(self.account_id, "STOCK", "account")
         if not isinstance(assets, list) or len(assets) != 1 or str(assets[0].m_strAccountID) != self.account_id:
             raise ValueError("QMT_ACCOUNT_MISMATCH")
         asset = assets[0]
         positions = self.inner.trade.get_trade_detail_data(self.account_id, "STOCK", "position")
-        orders = self.trader.query_stock_orders(self.account)
-        trades = self.trader.query_stock_trades(self.account)
-        if not all(isinstance(rows, list) for rows in (positions, orders, trades)):
+        # This native route preserves None. The compatibility API can collapse it into [].
+        orders = self.inner.trade.get_trade_detail_data(self.account_id, "STOCK", "order")
+        trades = self.inner.trade.get_trade_detail_data(self.account_id, "STOCK", "deal")
+        if not isinstance(positions, list):
             raise ValueError("QMT_INCOMPLETE_SNAPSHOT")
         if any(str(getattr(row, "m_strAccountID", None) or getattr(row, "account_id", "")) != self.account_id
-               for rows in (positions, orders, trades) for row in rows):
+               for row in positions):
             raise ValueError("QMT_ACCOUNT_MISMATCH")
         balance = AccountData(gateway_name=self.gateway_name, accountid=self.account_id,
                               balance=amount(asset.m_dBalance), frozen=amount(asset.m_dFrozenCash))
@@ -203,16 +235,28 @@ class QmtGateway(BaseGateway):
             token = self.snapshots.begin(self.gateway_name, table)
             native = [snapshot_record(item, table) | {"source_account": self.account_id, "source_market": "qmt"}
                       for item in records]
-            if not self.snapshots.complete(self.gateway_name, table, token, native):
+            if not self.snapshots.complete(self.gateway_name, table, token, native, day):
                 raise RuntimeError("QMT_SNAPSHOT_NOT_CURRENT")
         self.on_account(balance)
         for position in parsed:
             self.on_position(position)
         self.complete_positions({position.vt_positionid for position in parsed})
-        for row in orders:
-            self.receive_order(row)
-        for row in trades:
-            self.receive_trade(row)
+        order_rows = self.parse_snapshot(orders, self.order_type, self.receive_order)
+        trade_rows = self.parse_snapshot(trades, self.trade_type, self.receive_trade)
+        same_day = datetime.now(CHINA).date() == synced_at.date()
+        orders_complete = same_day and isinstance(orders, list) and all(
+            row is not None and (row.trading_day or not row.is_active()) for row in order_rows
+        )
+        with self.lock:
+            self.journal.replace_active(order_rows, requested_at, complete=orders_complete)
+        native_trades = [row for row in trade_rows if row is not None and row.trading_day == day]
+        filled = {}
+        for trade in {item.vt_tradeid: item for item in native_trades}.values():
+            filled[trade.orderid] = filled.get(trade.orderid, 0) + trade.volume
+        trades_complete = (orders_complete and isinstance(trades, list)
+                           and all(row is not None and row.trading_day for row in trade_rows)
+                           and all(filled.get(row.orderid, 0) >= row.traded
+                                   for row in order_rows if row.trading_day == day))
         for code in self.symbols:
             if code not in self.contracts:
                 self.load_contract(code)
@@ -222,10 +266,19 @@ class QmtGateway(BaseGateway):
             except Exception:
                 # A failed market probe must not invalidate fresh account and position snapshots.
                 self.observe_state(market_data_connected=False)
-        self.last_confirmed = monotonic()
+        self.last_confirmed = requested_at if orders_complete and trades_complete else 0
         self.last_error = None
         self.observe_state(account_initialized=True, positions_initialized=True,
-                           orders_initialized=True, trades_initialized=True, trading_ready=self.trading_enabled)
+                           orders_initialized=orders_complete, trades_initialized=trades_complete,
+                           trading_ready=self.trading_enabled and bool(self.last_confirmed)
+                           and 0 <= monotonic() - self.last_confirmed < 10,
+                           trade_history_state=("synchronized" if native_trades else "synchronized_empty")
+                           if trades_complete else "partial" if native_trades else "not_synchronized",
+                           trade_history_scope="current_qmt_trading_day; earlier locally_observed_executions",
+                           trade_history_trading_day=day,
+                           trade_history_sync_complete=trades_complete,
+                           trade_history_synced_at=synced_at.astimezone(timezone.utc).isoformat()
+                           if trades_complete else None)
 
     def position(self, row):
         symbol, market = security(f"{row.m_strInstrumentID}.{row.m_strExchangeID}")
@@ -239,10 +292,31 @@ class QmtGateway(BaseGateway):
         position.extra = {"available_status": "native"}
         return position
 
-    def receive_order(self, row):
+    def parse_snapshot(self, rows, row_type, receive):
+        result = []
+        if isinstance(rows, list):
+            for row in rows:
+                if isinstance(row, dict):
+                    row = row_type.from_any(dict(row))
+                    # This response is scoped by the explicit native account query above.
+                    if not (getattr(row, "m_strAccountID", None) or getattr(row, "account_id", None)):
+                        row.account_id = self.account_id
+                    result.append(receive(row))
+                else:
+                    result.append(None)
+        return result
+
+    def from_account(self, row):
+        native = getattr(row, "m_strAccountID", None)
+        normalized = getattr(row, "account_id", None)
+        return bool(native or normalized) and all(
+            str(account) == self.account_id for account in (native, normalized) if account
+        )
+
+    def receive_order(self, row, *, pushed=False):
         try:
-            if str(getattr(row, "m_strAccountID", "")) != self.account_id or not row.order_sysid:
-                return
+            if not self.from_account(row) or not row.order_sysid:
+                return None
             symbol, market = security(row.stock_code)
             side, offset = sides(row.offset_flag)
             status = STATES[row.order_status]
@@ -251,19 +325,36 @@ class QmtGateway(BaseGateway):
                               type=OrderType.LIMIT if row.price_type == 11 else None,
                               price=amount(row.price), volume=amount(row.order_volume), traded=amount(row.traded_volume),
                               status=status, datetime=source_time(row.order_time), reference=row.order_remark)
+            order.source_account, order.source_market = self.account_id, "qmt"
+            order.time_in_force = "DAY"
+            trading_day = source_day(row, order.datetime, ("m_strTradingDay", "m_strOrderDate", "m_strEntrustDate"))
+            order.trading_day = trading_day.isoformat() if trading_day else None
+            if trading_day:
+                order.valid_until = datetime.combine(trading_day, time(15), CHINA).isoformat()
         except (AttributeError, KeyError, TypeError, ValueError):
-            return
+            return None
         with self.lock:
+            if pushed:
+                self.native_events.add("order")
             previous = self.orders.get(order.orderid)
-            if previous is not None and (previous == order or previous.status in TERMINAL or previous.traded > order.traded):
-                return
-            self.orders[order.orderid] = order
+            if previous is not None and previous.trading_day == order.trading_day and (
+                previous == order or previous.status in TERMINAL or previous.traded > order.traded
+            ):
+                if pushed and previous == order:
+                    self.journal.observe_order(previous)
+                return previous
+            self.journal.record("orders", [order])
+            if previous is None or (order.trading_day or "") >= (previous.trading_day or ""):
+                self.orders[order.orderid] = order
+            if pushed:
+                self.journal.observe_order(order)
         self.on_order(order)
+        return order
 
-    def receive_trade(self, row):
+    def receive_trade(self, row, *, pushed=False):
         try:
-            if str(getattr(row, "m_strAccountID", "")) != self.account_id or not row.order_sysid or not row.traded_id:
-                return
+            if not self.from_account(row) or not row.order_sysid or not row.traded_id:
+                return None
             symbol, market = security(row.stock_code)
             side, offset = sides(row.offset_flag)
             # Exchange-qualified IDs prevent collisions between Shanghai and Shenzhen executions.
@@ -272,13 +363,42 @@ class QmtGateway(BaseGateway):
                               orderid=market.value + ":" + str(row.order_sysid),
                               direction=side, offset=offset, price=amount(row.traded_price),
                               volume=amount(row.traded_volume), datetime=source_time(row.traded_time))
+            if trade.price <= 0 or trade.volume <= 0:
+                return None
+            trade.source_account, trade.source_market = self.account_id, "qmt"
+            trading_day = source_day(row, trade.datetime, (
+                "m_strTradingDay", "m_strTradeDate", "m_strDealDate", "trade_date",
+            ))
+            trade.trading_day = trading_day.isoformat() if trading_day else None
+            for name in ("m_dCommission", "m_dComssion"):
+                if getattr(row, name, None) is not None:
+                    trade.commission = amount(getattr(row, name))
+                    break
         except (AttributeError, KeyError, TypeError, ValueError):
-            return
+            return None
         with self.lock:
-            if trade.tradeid in self.trades:
-                return
-            self.trades.add(trade.tradeid)
+            if pushed:
+                self.native_events.add("trade")
+            key = trade.trading_day, trade.tradeid
+            if key in self.trades:
+                return self.trades[key]
+            self.journal.record("trades", [trade])
+            self.trades[key] = trade
         self.on_trade(trade)
+        return trade
+
+    def execution_view(self, table):
+        if not hasattr(self, "journal"):
+            return []
+        now = datetime.now(timezone.utc)
+        if table == "active_orders":
+            return self.journal.current_orders(now)
+        rows = self.journal.history(table, self.account_id)
+        if table == "orders":
+            for row in rows:
+                row.lifecycle_state = ("EXPIRED" if row.is_active() and row.valid_until
+                                       and datetime.fromisoformat(row.valid_until) <= now else None)
+        return rows
 
     def load_contract(self, code):
         symbol, market = security(code)
@@ -381,14 +501,38 @@ class QmtGateway(BaseGateway):
             raise ValueError("QMT_INVALID_ORDER")
         if price % Decimal(str(contract.pricetick)) or volume != volume.to_integral_value():
             raise ValueError("QMT_PRICE_OR_SHARE_INCREMENT_INVALID")
+        if req.direction == Direction.LONG and volume % self.order_lots.get(code, 1):
+            raise ValueError("QMT_BUY_LOT_INVALID")
         return dict(code=code, side=23 if req.direction == Direction.LONG else 24,
                     price=float(price), volume=int(volume))
 
     def live_trader(self):
         trader = self.trader
-        if not self.trading_enabled or trader is None or not 0 <= monotonic() - self.last_confirmed < 10:
+        if not self.trading_enabled or trader is None or not self.last_confirmed or not (
+            0 <= monotonic() - self.last_confirmed < 10
+        ):
             raise PermissionError("QMT_TRADE_NOT_READY")
         return trader
+
+    def check_execution_funds(self, req):
+        if req.direction == Direction.LONG:
+            view = self.snapshots.view(self.gateway_name, "accounts")
+            row = next((item for item in view["items"] if item.get("accountid") == self.account_id), {})
+            required = Decimal(str(req.price)) * Decimal(str(req.volume))
+            available = row.get("available")
+            if view["state"] != "live" or available is None or required > Decimal(str(available)):
+                raise PermissionError("QMT_AVAILABLE_FUNDS_INSUFFICIENT")
+        else:
+            view = self.snapshots.view(self.gateway_name, "positions")
+            available = sum(Decimal(str(item["volume"])) - Decimal(str(item["frozen"]))
+                            for item in view["items"] if item["vt_symbol"] == req.vt_symbol)
+            if view["state"] != "live" or Decimal(str(req.volume)) > available:
+                raise PermissionError("QMT_SELLABLE_POSITION_INSUFFICIENT")
+            code = req.symbol + "." + SUFFIX[req.exchange]
+            volume = Decimal(str(req.volume))
+            lot = self.order_lots.get(code, 1)
+            if volume % lot and volume != available and volume != available % lot:
+                raise PermissionError("QMT_ODD_LOT_MUST_CLOSE_REMAINDER")
 
     def place_prepared_order(self, prepared, identity):
         trader = self.live_trader()
@@ -420,8 +564,7 @@ class QmtGateway(BaseGateway):
 
     def cancel_order(self, req):
         trader = self.live_trader()
-        with self.lock:
-            order = self.orders.get(req.orderid)
+        order = next((item for item in self.execution_view("active_orders") if item.orderid == req.orderid), None)
         if not order or not order.is_active() or order.exchange != req.exchange or order.symbol != req.symbol:
             raise ValueError("QMT_ACTIVE_ORDER_NOT_FOUND")
         sysid = req.orderid.split(":", 1)[1]

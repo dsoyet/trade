@@ -44,6 +44,11 @@ class Runtime:
         self.income_ledgers = {}
         self.order_rpc = None
         self.policy = Policy(cfg.get("allow_trading", False))
+        allowed = cfg.get("trading_gateways")
+        self.gateway_policies = {
+            entry["name"]: self.policy if allowed is None or entry["name"] in allowed else Policy(False)
+            for entry in cfg["gateways"]
+        }
         try:
             prepare(self.root)
             from vnpy.trader.setting import SETTINGS
@@ -132,7 +137,7 @@ class Runtime:
                 native = getattr(self.main, method)
 
                 def routed(req, gateway_name, native=native):
-                    self.policy.trading()
+                    self.gateway_policies[gateway_name].trading()
                     contract = self.main.get_contract(req.vt_symbol)
                     if not contract or contract.gateway_name != gateway_name:
                         raise ValueError("CONTRACT_GATEWAY_MISMATCH")
@@ -152,7 +157,7 @@ class Runtime:
                     gateway,
                     entry["kind"],
                     self.status,
-                    self.policy,
+                    self.gateway_policies[entry["name"]],
                     self.check_contract,
                     self.position_complete,
                     snapshots=self.snapshots,
@@ -359,7 +364,7 @@ class Runtime:
             if entry["kind"] == "binance_portfolio":
                 setting = dict(setting)
                 setting["Enable Portfolio Trading"] = (
-                    self.policy.allow_trading and entry.get("enable_trading", False)
+                    self.gateway_policies[name].allow_trading and entry.get("enable_trading", False)
                 )
                 for field in (
                     "Trading Symbols",
@@ -369,7 +374,7 @@ class Runtime:
                     if field in entry:
                         setting[field] = entry[field]
             if entry["kind"] == "qmt":
-                setting["enable_trading"] = self.policy.allow_trading and entry.get("enable_trading", False)
+                setting["enable_trading"] = self.gateway_policies[name].allow_trading and entry.get("enable_trading", False)
             self.main.gateways[name].source_account = (
                 setting.get("用户名")
                 if entry["kind"] == "ctp"

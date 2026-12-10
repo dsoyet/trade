@@ -8,6 +8,8 @@ param(
     [string]$WheelHouse,
     [string]$QmtLaunchConfig,
     [string]$QmtWheelHouse,
+    [string]$QmtTradingPolicy,
+    [string]$QmtTradingWheelHouse,
     [switch]$Offline,
     [string]$ProjectGitConfig,
     [string]$ListenAddress = '127.0.0.1',
@@ -149,6 +151,21 @@ function Prepare-Release {
         })
         Invoke-Native $uv (@('pip','install','--python',$python,'--offline','--no-index','--no-deps') + $wheels) | Out-Null
     }
+    if ($QmtTradingPolicy) {
+        if (!$QmtLaunchConfig -or !$QmtTradingWheelHouse) { throw 'QMT bridge and verified signing guard wheels are required' }
+        $manifest = @(Get-Content -LiteralPath (Join-Path $QmtTradingWheelHouse 'sha256.json') -Raw | ConvertFrom-Json)
+        if (@($manifest | Where-Object { $_.Name -like 'trading_mcp-*.whl' }).Count -ne 1) {
+            throw 'Expected one pinned Trading MCP wheel'
+        }
+        $wheels = @(foreach ($entry in $manifest) {
+            if ($entry.Name -notmatch '^[a-zA-Z0-9_.-]+\.whl$') { throw 'Invalid signed guard wheel' }
+            $wheel = Join-Path $QmtTradingWheelHouse $entry.Name
+            if ((Get-FileHash -LiteralPath $wheel).Hash -ne $entry.SHA256) { throw 'Signed guard wheel hash mismatch' }
+            $wheel
+        })
+        Invoke-Native $uv (@('pip','install','--python',$python,'--offline','--no-index','--no-deps') + $wheels) | Out-Null
+        Invoke-Native $python @('-c','import trading_mcp.phase1_guard') | Out-Null
+    }
     New-Item -ItemType Directory -Path (Join-Path $data '.vntrader') -Force | Out-Null
     Push-Location -LiteralPath $data
     try {
@@ -279,9 +296,21 @@ try {
             Copy-Item -LiteralPath $EncryptedSettings -Destination $encrypted -Force
         }
         if (!(Test-Path -LiteralPath $encrypted)) { throw 'CTP settings must be supplied as an encrypted SOPS file' }
-        $plan = [ordered]@{ node='trading-cn'; revision=$Revision; versions=$versions; config_version=1; listen=$ListenAddress; peer=$AllowedPeer; qmt_launch_config=$QmtLaunchConfig }
+        $plan = [ordered]@{ node='trading-cn'; revision=$Revision; versions=$versions; config_version=1; listen=$ListenAddress; peer=$AllowedPeer; qmt_launch_config=$QmtLaunchConfig; qmt_trading_policy=$QmtTradingPolicy }
     }
 
+    $tradingPolicy = $null
+    if ($plan.qmt_trading_policy) {
+        $tradingPolicy = Get-Content -LiteralPath $plan.qmt_trading_policy -Raw | ConvertFrom-Json
+        $binding = Get-Content -LiteralPath $plan.qmt_launch_config -Raw | ConvertFrom-Json
+        $venues = @($tradingPolicy.accounts.PSObject.Properties.Name)
+        if ($venues.Count -ne 1 -or $venues[0] -cne 'QMT_JUNZHI_LIVE' -or
+            [string]$tradingPolicy.accounts.QMT_JUNZHI_LIVE.account -cne [string]$binding.identity.account_id -or
+            !$tradingPolicy.accounts.QMT_JUNZHI_LIVE.actors -or
+            !(Test-Path -LiteralPath $tradingPolicy.public_key_file -PathType Leaf)) {
+            throw 'Signed QMT policy does not match the bound venue, account, actors and operator key'
+        }
+    }
     $old = if (Test-Path -LiteralPath $current) { Get-Content -LiteralPath $current -Raw | ConvertFrom-Json }
     if (Get-Service $service -ErrorAction SilentlyContinue) { Stop-Service $service }
     try {
@@ -294,8 +323,18 @@ try {
         }
         if ($plan.qmt_launch_config) {
             $qmtFile = Join-Path $configDir 'qmt-junzhi.json'
-            Write-JsonFile $qmtFile @{launch_config=$plan.qmt_launch_config; symbols=@('600000.SH','511360.SH','000001.SZ')}
-            $cfg.gateways += @{name='QMT_JUNZHI_LIVE';kind='qmt';enabled=$true;auto_connect=$true;enable_trading=$false;setting_file=$qmtFile}
+            Write-JsonFile $qmtFile @{
+                launch_config=$plan.qmt_launch_config
+                symbols=@('600000.SH','511360.SH','000001.SZ')
+                order_lots=@{'600000.SH'=100;'511360.SH'=100;'000001.SZ'=100}
+            }
+            $cfg.gateways += @{name='QMT_JUNZHI_LIVE';kind='qmt';enabled=$true;auto_connect=$true;enable_trading=[bool]$tradingPolicy;setting_file=$qmtFile}
+            if ($tradingPolicy) {
+                $cfg.allow_trading = $true
+                $cfg.trading_gateways = @('QMT_JUNZHI_LIVE')
+                $cfg.transactional_rpc = $tradingPolicy
+                Set-PrivateAcl $tradingPolicy.public_key_file 'Read'
+            }
         }
         Write-JsonFile $config $cfg
         Write-ServiceXml $Revision
@@ -321,10 +360,11 @@ try {
         }
         Start-Service $service
         $evidence = Wait-Ready
-        if ($old -and ($old.revision -ne $Revision -or $old.listen -ne $plan.listen -or $old.peer -ne $plan.peer)) {
+        if ($old -and ($old.revision -ne $Revision -or $old.listen -ne $plan.listen -or $old.peer -ne $plan.peer -or
+                      $old.qmt_trading_policy -ne $plan.qmt_trading_policy)) {
             Write-JsonFile $previous $old
         }
-        $record = [ordered]@{node=$plan.node;revision=$Revision;versions=$plan.versions;config_version=$plan.config_version;listen=$plan.listen;peer=$plan.peer;qmt_launch_config=$plan.qmt_launch_config;deployed_at=[DateTime]::UtcNow.ToString('o');service='Running';result='success'}
+        $record = [ordered]@{node=$plan.node;revision=$Revision;versions=$plan.versions;config_version=$plan.config_version;listen=$plan.listen;peer=$plan.peer;qmt_launch_config=$plan.qmt_launch_config;qmt_trading_policy=$plan.qmt_trading_policy;deployed_at=[DateTime]::UtcNow.ToString('o');service='Running';result='success'}
         Write-JsonFile $current $record
         Write-JsonFile (Join-Path $deployment 'last-attempt.json') $record
         $management = Join-Path (Join-Path $releases $Revision) 'scripts\windows\service.ps1'

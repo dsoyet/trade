@@ -109,11 +109,12 @@ class SnapshotStore:
             previous = self.live.get(key)
             if (previous and previous["generation"] == epoch and previous["items"] == items
                     and previous["trading_day"] == trading_day and self.health != "write_failed"):
-                self.live[key] = {**previous, "confirmed": token}
+                self.live[key] = {**previous, "confirmed": token, "confirmed_at": utc_now().isoformat()}
                 return True
+            observed_at = utc_now().isoformat()
             entry = {
                 "generation": epoch, "revision": token[1], "kind": status["kind"],
-                "data_at": utc_now().isoformat(), "trading_day": trading_day,
+                "data_at": observed_at, "confirmed_at": observed_at, "trading_day": trading_day,
                 "items": items, "confirmed": token,
             }
             self.live[key] = entry
@@ -162,6 +163,7 @@ class SnapshotStore:
             return {
                 "state": state, "gateway_status": status["state"], "sync_complete": entry is not None,
                 "data_at": entry["data_at"] if entry else None,
+                "confirmed_at": entry.get("confirmed_at", entry["data_at"]) if entry else None,
                 "snapshot_at": saved["snapshot_at"] if published else None,
                 "snapshot_age_seconds": (
                     max(0, (utc_now() - datetime.fromisoformat(saved["snapshot_at"])).total_seconds())

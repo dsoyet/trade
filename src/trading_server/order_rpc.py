@@ -101,7 +101,9 @@ class OrderRpc:
         self.scope(actor, scopes, expires, "permissions")
         venue = self.venue(gateway, account)
         run = self.runtime
-        enabled = run.policy.allow_trading and run.entry(gateway).get("enable_trading", False)
+        enabled = getattr(run, "gateway_policies", {}).get(gateway, run.policy).allow_trading and run.entry(
+            gateway
+        ).get("enable_trading", False)
         halted = self.cfg.get("stop_new_orders", True) or Path(self.cfg["stop_file"]).exists()
         revoked = Path(self.cfg["revoke_file"]).exists()
         actions = {op: SCOPES[op] in scopes and op in venue["actions"] for op in SCOPES}
@@ -157,7 +159,7 @@ class OrderRpc:
             raise PermissionError("GATEWAY_OR_ACCOUNT_NOT_READY")
         evidence = self.runtime.snapshots.view(order["gateway"], "accounts")
         account = next((item for item in evidence["items"] if item.get("accountid") == order["account"]), None)
-        received = evidence.get("data_at")
+        received = evidence.get("confirmed_at") or evidence.get("data_at")
         if (account is None or evidence["state"] != "live" or not received
                 or not 0 <= time() - datetime.fromisoformat(received).timestamp() <= 45):
             raise PermissionError("ACCOUNT_DATA_NOT_FRESH")
@@ -176,12 +178,9 @@ class OrderRpc:
                 raise PermissionError("ORDER_LIMIT_EXCEEDED")
             req = OrderRequest(native_symbol, Exchange(exchange), Direction[order["direction"]],
                                OrderType.LIMIT, volume, price, Offset[order["offset"]])
-            if req.direction == Direction.SHORT:
-                positions = self.runtime.snapshots.view(order["gateway"], "positions")
-                available = sum(Decimal(str(item["volume"])) - Decimal(str(item["frozen"]))
-                                for item in positions["items"] if item["vt_symbol"] == order["vt_symbol"])
-                if positions["state"] != "live" or volume > available:
-                    raise PermissionError("QMT_SELLABLE_POSITION_INSUFFICIENT")
+            if not row.get("trading_ready"):
+                raise PermissionError("QMT_TRADE_NOT_READY")
+            gate.check_execution_funds(req)
             return gate, gate.prepare_order(req), {
                 "contract": {"vt_symbol": contract.vt_symbol, "multiplier": "1", "quantity_unit": "shares",
                              "price_tick": str(contract.pricetick), "quantity_step": "1"},
@@ -314,7 +313,11 @@ class OrderRpc:
                 row = self.runtime.status.snapshot()[order["gateway"]]
                 if row["state"] != "READY" or not row["account_initialized"]:
                     raise PermissionError("GATEWAY_OR_ACCOUNT_NOT_READY")
-                native = self.runtime.main.get_order(order["vt_orderid"])
+                if qmt:
+                    native = next((item for item in gate.execution_view("active_orders")
+                                   if item.vt_orderid == order["vt_orderid"]), None)
+                else:
+                    native = self.runtime.main.get_order(order["vt_orderid"])
                 if native is None or native.gateway_name != order["gateway"] or not native.is_active():
                     raise ValueError("ACTIVE_ORDER_NOT_FOUND")
                 if native.vt_symbol not in permission["limits"]["symbols"]:

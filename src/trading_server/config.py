@@ -50,6 +50,13 @@ def load(path):
         for key in ("enabled", "auto_connect", "enable_trading", "setting_sops"):
             if type(gateway.get(key, False)) is not bool:
                 raise ValueError(f"{key} must be boolean")
+    if "trading_gateways" in cfg:
+        allowed = cfg["trading_gateways"]
+        if not isinstance(allowed, list) or not all(isinstance(name, str) and name in names for name in allowed):
+            raise ValueError("Trading gateway allowlist must contain configured gateway names")
+        if any(gate["kind"] == "qmt" and gate.get("enable_trading") and cfg.get("allow_trading")
+               and gate["name"] not in allowed for gate in gateways):
+            raise ValueError("QMT trading must be included in the explicit trading gateway allowlist")
     cfg["runtime"] = str(
         (path.parent / cfg.get("runtime", "../runtime/server")).resolve()
     )
