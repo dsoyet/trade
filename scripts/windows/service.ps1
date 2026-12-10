@@ -304,11 +304,14 @@ try {
         $tradingPolicy = Get-Content -LiteralPath $plan.qmt_trading_policy -Raw | ConvertFrom-Json
         $binding = Get-Content -LiteralPath $plan.qmt_launch_config -Raw | ConvertFrom-Json
         $venues = @($tradingPolicy.accounts.PSObject.Properties.Name)
+        $transactionCredential = if ($tradingPolicy.transaction_key_file) {
+            $tradingPolicy.transaction_key_file
+        } else { $tradingPolicy.public_key_file }
         if ($venues.Count -ne 1 -or $venues[0] -cne 'QMT_JUNZHI_LIVE' -or
             [string]$tradingPolicy.accounts.QMT_JUNZHI_LIVE.account -cne [string]$binding.identity.account_id -or
             !$tradingPolicy.accounts.QMT_JUNZHI_LIVE.actors -or
-            !(Test-Path -LiteralPath $tradingPolicy.public_key_file -PathType Leaf)) {
-            throw 'Signed QMT policy does not match the bound venue, account, actors and operator key'
+            !$transactionCredential -or !(Test-Path -LiteralPath $transactionCredential -PathType Leaf)) {
+            throw 'QMT transaction policy does not match the bound venue, account, actors and service credential'
         }
     }
     $old = if (Test-Path -LiteralPath $current) { Get-Content -LiteralPath $current -Raw | ConvertFrom-Json }
@@ -333,7 +336,7 @@ try {
                 $cfg.allow_trading = $true
                 $cfg.trading_gateways = @('QMT_JUNZHI_LIVE')
                 $cfg.transactional_rpc = $tradingPolicy
-                Set-PrivateAcl $tradingPolicy.public_key_file 'Read'
+                Set-PrivateAcl $transactionCredential 'Read'
             }
         }
         Write-JsonFile $config $cfg
