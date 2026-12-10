@@ -153,7 +153,7 @@ function Prepare-Release {
     }
     if ($QmtTradingPolicy) {
         if (!$QmtLaunchConfig -or !$QmtTradingWheelHouse) { throw 'QMT bridge and verified signing guard wheels are required' }
-        $manifest = @(Get-Content -LiteralPath (Join-Path $QmtTradingWheelHouse 'sha256.json') -Raw | ConvertFrom-Json)
+        $manifest = Get-Content -LiteralPath (Join-Path $QmtTradingWheelHouse 'sha256.json') -Raw | ConvertFrom-Json
         if (@($manifest | Where-Object { $_.Name -like 'trading_mcp-*.whl' }).Count -ne 1) {
             throw 'Expected one pinned Trading MCP wheel'
         }
