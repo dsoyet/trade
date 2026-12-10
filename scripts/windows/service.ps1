@@ -191,7 +191,7 @@ function Write-ServiceXml($Rev) {
     $text = @"
 <service>
   <id>TradingServer</id><name>TradingServer</name>
-  <description>Read-only CTP Trading Server</description>
+  <description>CS89 Trading Server</description>
   <executable>$($escaped.python)</executable><arguments>$argsRun</arguments>
   <stopexecutable>$($escaped.python)</stopexecutable><stoparguments>$argsStop</stoparguments>
   <workingdirectory>$($escaped.data)</workingdirectory>
@@ -222,15 +222,16 @@ function Wait-Ready {
                 $configured = Get-Content -LiteralPath $config -Raw -Encoding UTF8 | ConvertFrom-Json
                 $address = ([Uri]$configured.rpc.rep).Host
                 $listeners = @(Get-NetTCPConnection -State Listen -LocalPort 4101,4102 -ErrorAction SilentlyContinue)
-                if ($snap.rpc_active -and $snap.readonly -and !$snap.stopping -and
+                $expectedReadOnly = !$configured.allow_trading
+                if ($snap.rpc_active -and $snap.readonly -eq $expectedReadOnly -and !$snap.stopping -and
                     @($listeners | Where-Object LocalAddress -eq $address).Count -eq 2) {
-                    return [ordered]@{ service='Running'; address=$address; rpc=$true; readonly=$true; gateway=$snap.gateways.CTP_LIVE }
+                    return [ordered]@{ service='Running'; address=$address; rpc=$true; readonly=$snap.readonly; gateway=$snap.gateways.CTP_LIVE }
                 }
             } catch { }
         }
         Start-Sleep -Seconds 1
     }
-    throw 'TradingServer did not start its read-only RPC listeners'
+    throw 'TradingServer did not start its configured RPC listeners'
 }
 
 if ($Action -in 'start','stop','restart','status','verify') {
