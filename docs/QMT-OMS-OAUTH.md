@@ -11,15 +11,15 @@
 
 请求沿用 Aliyun 正式 Trading MCP。Authelia 核验 issuer、audience、OAuth 客户端和 token；MCP 校验允许交易的 OAuth subject 以及独立的 `order:preview`、`order:submit`、`order:cancel` scope。用户在确认完整预览之后才执行对应的 `send_order` 或 `cancel_order`。该调用需要同一个预览 ID、摘要和显式确认。
 
-MCP 和 CS89 通过现有私网 RPC 传递请求。主机间凭据用于认证内部调用，用户无需单独密钥或签名工具。CS89 再核对绑定账户、允许的 OAuth subject、证券、数量金额上限和当前网关状态。旧的直接变更 RPC 在交易路由启用时拒绝。预览和执行都保持本地验证，执行意图优先持久化，结果未知通过原生订单查询核对。
+MCP 和 CS89 通过现有私网 RPC 传递请求。主机间凭据用于认证内部调用，用户在 MCP 内确认。CS89 再核对绑定账户、允许的 OAuth subject、原生合约和当前网关状态。旧的直接变更 RPC 在交易路由启用时拒绝。预览和执行都保持本地验证，执行意图优先持久化，结果未知通过原生订单查询核对。
 
-部署文件只配置 CS89 的 `QMT_JUNZHI_LIVE`。当前三只已配置证券使用 100 股或份的买入申报单位，零股卖出依可卖持仓验证，最小报价变动取券商合约元数据。首次开通单笔上限为 100,000 股或份和 3,000,000 元。交易所价格区间、费用和实际接受状态由券商验证。
+部署的交易策略只绑定 CS89 的 `QMT_JUNZHI_LIVE` 和已授权身份。合约按证券代码即时查询，支持 `SSE`、`SZSE`、`BSE`，搜索也识别君智使用的 `SH`、`SZ`、`BJ` 后缀。首次开通时的标的名单、单笔股数与金额上限和固定申报手数已移除。最小报价变动取原生合约元数据，买卖资格、原生申报单位、价量边界和实际受理由券商和交易所判断。资金及可卖量继续使用绑定账户的实时快照核验。
 
 ## 部署与恢复
 
 Windows 使用 [service.ps1](../scripts/windows/service.ps1) 的 `-QmtTradingPolicy` 和 `-QmtTradingWheelHouse`。主机策略由管理员写入受限目录，关联已验证的账户和 OAuth subject，后端依赖使用带哈希清单的离线 wheel。策略和服务凭据只保存在受控主机。
 
-Aliyun 由 Nix 声明 MCP、专用 OAuth 客户端 scope 和资源元数据。局部切换时保持与生产在用系统代次一致的其他服务配置。若需暂停实盘，按正常 Windows 发布流程切回已有的只读部署记录，同时取消该资源的交易 scope。保留 SQLite 成交归档和操作审计。
+Aliyun 由 Nix 声明 MCP、专用 OAuth 客户端 scope 和资源元数据。现有 OAuth 交易部署升级可运行 Nix 仓库的 `scripts/update-aliyun-trading-mcp.sh <已构建的 Aliyun Nix 闭包>`，保持其他服务及认证配置。若需暂停实盘，按正常 Windows 发布流程切回已有的只读部署记录，同时取消该资源的交易 scope。保留 SQLite 成交归档和操作审计。
 
 ## 2026-12-10 生产验收
 
@@ -32,3 +32,12 @@ CS89 使用 Trading Server `45037898e9c861dd92fffd517e7ca0066c9acc63`、Trading 
 - 公网 OAuth 资源公布全部三个交易 scope。11:34 的 Authelia 授权记载已向同一用户授予这三个 scope。Aliyun 使用部署代码和真实 CS89 RPC 完成 MCP 工具目录及预览验收，结果为 `AWAITING_CONFIRMATION`。该测试的认证在进程内使用测试替身，另外核对了缺 scope、非绑定主体、无显式确认及无活动委托均被拒绝。当前 ChatGPT 会话仍显示旧工具目录，未用公网 OAuth 令牌调用新的交易工具。
 - 已验证成交链路为原生查询和轮询补偿。本次部署期间没有新委托可用来独立验收原生委托和成交推送，也没有正向撤单预览样本。
 - 自动化测试覆盖明确确认、跨主体拒绝、重复执行与超时核对。Trading Server 91 项测试通过，Trading MCP 36 项测试通过。Ruff 通过，Aliyun NixOS 构建通过。
+
+## 2026-12-10 动态合约与原生规则升级
+
+Trading Server `74b114cd30c2b6ba23d4281be729b502c44afd31`、Trading MCP `0b5c605452d933e0192e1664e0c5b86f52a11526`、Aliyun Nix `71405fb5fa3f94d8415d71868ae1a6b410acf1b1`。
+
+- Windows 服务冷启动时合约数为 0。生产 RPC 动态加载 `510300.SSE`、`159915.SZSE`、`920002.BSE`，同时验证无效代码 `999999.SZSE` 未返回合约。
+- 使用此前未配置的 `510300.SSE` 测试限价预览。QMT 报告交易开启且就绪，交易执行记录保持 0 条。
+- 正式 OAuth MCP 按需查到 `588000.SSE`，使用君智后缀搜索到 `159919.SZSE` 和 `920002.BSE`。最终 QMT 和 CTP 均为 `READY`。Aliyun 局部更新 Trading MCP unit，沿用在用的 OAuth 与 Caddy 配置。
+- 自动化覆盖超过旧上限的 QMT 预览和确认、跨会话重试保护，以及其他网关沿用原上限。Trading Server 92 项和 Trading MCP 38 项测试通过，Ruff 检查与 Aliyun NixOS 构建通过。
