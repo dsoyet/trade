@@ -21,8 +21,9 @@ from .executions import ExecutionJournal
 from .snapshots import snapshot_record
 
 CHINA = ZoneInfo("Asia/Shanghai")
-MARKETS = {"SH": Exchange.SSE, "SZ": Exchange.SZSE}
+MARKETS = {"SH": Exchange.SSE, "SZ": Exchange.SZSE, "BJ": Exchange.BSE}
 SUFFIX = {exchange: suffix for suffix, exchange in MARKETS.items()}
+CANCEL_MARKETS = {Exchange.SSE: 0, Exchange.SZSE: 1, Exchange.BSE: 70}
 STATES = {
     48: Status.SUBMITTING, 49: Status.SUBMITTING, 50: Status.NOTTRADED,
     51: Status.NOTTRADED, 52: Status.PARTTRADED, 53: Status.CANCELLED,
@@ -32,7 +33,7 @@ TERMINAL = {Status.CANCELLED, Status.ALLTRADED, Status.REJECTED}
 
 
 def security(code):
-    match = re.fullmatch(r"([0-9]{6})\.(SH|SZ)", str(code))
+    match = re.fullmatch(r"([0-9]{6})\.(SH|SZ|BJ)", str(code))
     if not match:
         raise ValueError("QMT_SECURITY_UNSUPPORTED")
     return match[1], MARKETS[match[2]]
@@ -97,7 +98,6 @@ class QmtGateway(BaseGateway):
         self.wanted = set()
         self.subscriptions = {}
         self.market_online = False
-        self.order_lots = {}
         self.log = logging.getLogger(__name__)
         self.last_error = None
 
@@ -131,11 +131,6 @@ class QmtGateway(BaseGateway):
         self.symbols = configured.split() if isinstance(configured, str) else list(configured)
         for code in self.symbols:
             security(code)
-        self.order_lots = setting.get("order_lots", {})
-        if not isinstance(self.order_lots, dict) or any(
-            code not in self.symbols or type(lot) is not int or lot < 1 for code, lot in self.order_lots.items()
-        ):
-            raise ValueError("QMT_INVALID_ORDER_LOT")
         configure(host="127.0.0.1", port=self.port, token=cfg["token"],
                   bridge_id=identity["bridge_id"], transport="center", timeout=8)
         self.inner = QmtInnerApi(account_id=self.account_id, account_type="STOCK")
@@ -260,12 +255,11 @@ class QmtGateway(BaseGateway):
         for code in self.symbols:
             if code not in self.contracts:
                 self.load_contract(code)
-        if self.symbols and not self.market_online:
-            try:
-                self.receive_quote(self.xtdata.get_full_tick(self.symbols[:1]), snapshot=True)
-            except Exception:
-                # A failed market probe must not invalidate fresh account and position snapshots.
-                self.observe_state(market_data_connected=False)
+        if not self.market_online:
+            with self.lock:
+                probe_code = next(iter(self.wanted or self.contracts), None)
+            if probe_code:
+                self.probe_market(probe_code)
         self.last_confirmed = requested_at if orders_complete and trades_complete else 0
         self.last_error = None
         self.observe_state(account_initialized=True, positions_initialized=True,
@@ -400,16 +394,56 @@ class QmtGateway(BaseGateway):
                                        and datetime.fromisoformat(row.valid_until) <= now else None)
         return rows
 
+    def resolve_contract(self, vt_symbol):
+        try:
+            symbol, exchange = vt_symbol.rsplit(".", 1)
+            code = f"{symbol}.{SUFFIX[Exchange(exchange)]}"
+            security(code)
+        except (KeyError, ValueError):
+            return None
+        with self.lock:
+            contract = self.contracts.get(code)
+        if contract is None:
+            if self.trader is None:
+                return None
+            contract = self.load_contract(code)
+        if contract is not None and not self.market_online:
+            self.probe_market(code)
+        return contract
+
+    def probe_market(self, code):
+        try:
+            data = self.xtdata.get_full_tick([code])
+        except Exception:
+            return
+        if isinstance(data, dict):
+            self.market_online = True
+            self.observe_state(market_data_connected=True)
+            self.receive_quote(data, snapshot=True)
+
     def load_contract(self, code):
         symbol, market = security(code)
-        detail = self.xtdata.get_instrument_detail(code)
-        if not detail or not detail.get("InstrumentName") or not detail.get("PriceTick"):
+        detail = self.xtdata.get_instrument_detail(code, iscomplete=True)
+        if not isinstance(detail, dict) or not detail.get("InstrumentName") or not detail.get("PriceTick"):
+            return None
+        if detail.get("InstrumentID") and str(detail["InstrumentID"]) != symbol:
+            return None
+        if detail.get("ExchangeID") and str(detail["ExchangeID"]) not in {market.value, SUFFIX[market]}:
+            return None
+        tick = amount(detail["PriceTick"])
+        if tick <= 0 or detail["InstrumentName"] == code:
             return None
         contract = ContractData(gateway_name=self.gateway_name, symbol=symbol, exchange=market,
                                 name=detail["InstrumentName"], product=Product.EQUITY,
-                                size=1, pricetick=amount(detail["PriceTick"]), min_volume=1,
+                                size=1, pricetick=tick, min_volume=1,
                                 history_data=True, net_position=True)
-        self.contracts[code] = contract
+        if not self.claim_contract(contract):
+            return None
+        with self.lock:
+            cached = self.contracts.get(code)
+            if cached is not None:
+                return cached
+            self.contracts[code] = contract
         self.on_contract(contract)
         return contract
 
@@ -495,14 +529,12 @@ class QmtGateway(BaseGateway):
         }:
             raise ValueError("QMT_CASH_LIMIT_ORDER_REQUIRED")
         code = req.symbol + "." + SUFFIX[req.exchange]
-        contract = self.contracts.get(code)
+        contract = self.contracts.get(code) or self.resolve_contract(req.vt_symbol)
         price, volume = Decimal(str(req.price)), Decimal(str(req.volume))
         if not contract or not price.is_finite() or not volume.is_finite() or price <= 0 or volume <= 0:
             raise ValueError("QMT_INVALID_ORDER")
         if price % Decimal(str(contract.pricetick)) or volume != volume.to_integral_value():
             raise ValueError("QMT_PRICE_OR_SHARE_INCREMENT_INVALID")
-        if req.direction == Direction.LONG and volume % self.order_lots.get(code, 1):
-            raise ValueError("QMT_BUY_LOT_INVALID")
         return dict(code=code, side=23 if req.direction == Direction.LONG else 24,
                     price=float(price), volume=int(volume))
 
@@ -528,11 +560,6 @@ class QmtGateway(BaseGateway):
                             for item in view["items"] if item["vt_symbol"] == req.vt_symbol)
             if view["state"] != "live" or Decimal(str(req.volume)) > available:
                 raise PermissionError("QMT_SELLABLE_POSITION_INSUFFICIENT")
-            code = req.symbol + "." + SUFFIX[req.exchange]
-            volume = Decimal(str(req.volume))
-            lot = self.order_lots.get(code, 1)
-            if volume % lot and volume != available and volume != available % lot:
-                raise PermissionError("QMT_ODD_LOT_MUST_CLOSE_REMAINDER")
 
     def place_prepared_order(self, prepared, identity):
         trader = self.live_trader()
@@ -568,7 +595,7 @@ class QmtGateway(BaseGateway):
         if not order or not order.is_active() or order.exchange != req.exchange or order.symbol != req.symbol:
             raise ValueError("QMT_ACTIVE_ORDER_NOT_FOUND")
         sysid = req.orderid.split(":", 1)[1]
-        if trader.cancel_order_stock_sysid(self.account, 0 if req.exchange == Exchange.SSE else 1, sysid) != 0:
+        if trader.cancel_order_stock_sysid(self.account, CANCEL_MARKETS[req.exchange], sysid) != 0:
             raise RuntimeError("QMT_CANCEL_NOT_ACKNOWLEDGED")
 
     def query_account(self):

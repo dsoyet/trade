@@ -329,8 +329,6 @@ try {
             $qmtFile = Join-Path $configDir 'qmt-junzhi.json'
             Write-JsonFile $qmtFile @{
                 launch_config=$plan.qmt_launch_config
-                symbols=@('600000.SH','511360.SH','000001.SZ')
-                order_lots=@{'600000.SH'=100;'511360.SH'=100;'000001.SZ'=100}
             }
             $cfg.gateways += @{name='QMT_JUNZHI_LIVE';kind='qmt';enabled=$true;auto_connect=$true;enable_trading=[bool]$tradingPolicy;setting_file=$qmtFile}
             if ($tradingPolicy) {

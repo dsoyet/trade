@@ -92,8 +92,30 @@ def test_qmt_explicit_china_source_time_and_market():
     assert source_time("20261209150000") == datetime(2026, 12, 9, 7, tzinfo=timezone.utc)
     assert source_time(None) is None
     assert security("000001.SZ") == ("000001", Exchange.SZSE)
+    assert security("920002.BJ") == ("920002", Exchange.BSE)
     with pytest.raises(ValueError):
         security("000001.HK")
+
+
+def test_qmt_loads_an_unseeded_contract_without_local_order_lots_or_size_limits():
+    gateway = QmtGateway(EventEngine(), "QMT_TEST")
+    gateway.trader = object()
+    gateway.market_online = True
+    calls, seen = [], []
+
+    def instrument(code, iscomplete):
+        calls.append((code, iscomplete))
+        return {"InstrumentName": "fixture", "PriceTick": 0.001} if code == "510300.SH" else None
+
+    gateway.xtdata = SimpleNamespace(get_instrument_detail=instrument)
+    gateway.claim_contract = lambda _: True
+    gateway.on_contract = seen.append
+    assert gateway.resolve_contract("999999.SSE") is None
+    req = OrderRequest("510300", Exchange.SSE, Direction.LONG, OrderType.LIMIT,
+                       Decimal("100001"), Decimal("31.001"), Offset.OPEN)
+    assert gateway.prepare_order(req)["volume"] == 100001
+    assert gateway.resolve_contract("510300.SSE") is seen[0]
+    assert calls == [("999999.SH", True), ("510300.SH", True)]
 
 
 def test_qmt_first_snapshot_establishes_market_before_first_lease():

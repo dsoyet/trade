@@ -136,9 +136,15 @@ class Runtime:
             for method in ("send_order", "cancel_order"):
                 native = getattr(self.main, method)
 
-                def routed(req, gateway_name, native=native):
+                def routed(req, gateway_name, native=native, method=method):
                     self.gateway_policies[gateway_name].trading()
                     contract = self.main.get_contract(req.vt_symbol)
+                    gateway = self.main.gateways[gateway_name]
+                    if self.entry(gateway_name)["kind"] == "qmt":
+                        if method == "cancel_order":
+                            return native(req, gateway_name)
+                        if not contract:
+                            contract = gateway.resolve_contract(req.vt_symbol)
                     if not contract or contract.gateway_name != gateway_name:
                         raise ValueError("CONTRACT_GATEWAY_MISMATCH")
                     return native(req, gateway_name)

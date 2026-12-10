@@ -252,6 +252,7 @@ def instrument(gateway, kind, status, policy, collision_check, position_complete
         gateway.central_status = lambda: status.snapshot()[name]
     if kind == "qmt":
         gateway.observe_state = update
+        gateway.claim_contract = collision_check
         gateway.complete_positions = lambda seen: position_complete(name, seen)
         gateway.snapshots = snapshots
     log = gateway.write_log

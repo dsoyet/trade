@@ -58,6 +58,7 @@ class CentralRpcEngine(RpcEngine):
             read_record.__name__ = getter
             self.server.register(read_record)
         self.server.register(self.get_gateway_snapshot)
+        self.server.register(self.resolve_contract)
         self.server.register(self.get_server_status)
         self.server.register(self.get_income_capability)
         self.server.register(self.get_income_history)
@@ -157,6 +158,18 @@ class CentralRpcEngine(RpcEngine):
     def get_server_status(self):
         return self.main_engine.runtime.snapshot()
 
+    def resolve_contract(self, gateway_name, vt_symbol):
+        if not isinstance(vt_symbol, str) or not 1 <= len(vt_symbol) <= 64:
+            raise ValueError("INVALID_CONTRACT")
+        gateway = self.main_engine.gateways.get(gateway_name)
+        if gateway is None:
+            return None
+        if hasattr(gateway, "resolve_contract"):
+            result = gateway.resolve_contract(vt_symbol)
+            return self.read_on_event_thread(lambda: rpc_record(result))
+        contract = self.read_on_event_thread(lambda: self.main_engine.get_contract(vt_symbol))
+        return rpc_record(contract) if contract and contract.gateway_name == gateway_name else None
+
     def get_gateway_capabilities(self, gateway_name):
         runtime = self.main_engine.runtime
         row = runtime.snapshot()["gateways"].get(gateway_name)
@@ -200,9 +213,6 @@ class CentralRpcEngine(RpcEngine):
             req = OrderRequest(payload["symbol"], Exchange[payload["exchange"]], Direction[payload["direction"]],
                                OrderType.LIMIT, decimal(payload["volume"]), decimal(payload["price"]),
                                Offset[payload["offset"]])
-            contract = runtime.main.get_contract(req.vt_symbol)
-            if contract is None or contract.gateway_name != gateway_name:
-                raise ValueError("CONTRACT_UNAVAILABLE")
             prepared = gateway.prepare_order(req)
             return {"valid": True, "action": action, "vt_symbol": req.vt_symbol, "can_submit": False,
                     "price": str(req.price), "shares": prepared["volume"],
@@ -210,7 +220,7 @@ class CentralRpcEngine(RpcEngine):
                     "unconfirmed": ["broker_acceptance", "fees", "broker_lot_and_price_bands"]}
 
         try:
-            return self.read_on_event_thread(build)
+            return build()
         except (ValueError, PermissionError, KeyError, TypeError, AttributeError):
             return {"valid": False, "can_submit": False, "error": "QMT_PREVIEW_REJECTED"}
 
