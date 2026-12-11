@@ -487,6 +487,11 @@ def instrument(gateway, kind, status, policy, collision_check, position_complete
         from vnpy_ib.ib_gateway import generate_ib_contract
 
         api = gateway.api
+        from vnpy.event import EVENT_TIMER
+
+        from .ib_orders import instrument_ib_orders
+
+        ib_orders = instrument_ib_orders(gateway)
         before(gateway, "on_tick", lambda p: ib_has_quote(p["data"]))
         contracts = []
         for vt_symbol in ib_market_contracts:
@@ -522,8 +527,6 @@ def instrument(gateway, kind, status, policy, collision_check, position_complete
             lambda p: getattr(p.get("execution"), "acctNumber", None) == api.account,
         )
         after(api, "connectAck", lambda p: update(network=True))
-        after(api, "connectionClosed", disconnect)
-
         def begin_ib():
             api.accounts.clear()
             ib_batches.clear()
@@ -531,29 +534,60 @@ def instrument(gateway, kind, status, policy, collision_check, position_complete
                 table: (snapshots.begin(name, table), {}) for table in ("accounts", "positions")
             })
 
-        def authenticated(p):
-            update(authenticated=True, network=True)
-            begin_ib()
-            # Explicit native read requests provide end callbacks, including empty positions.
-            api.client.reqPositions()
-            api.client.reqOpenOrders()
+        initialized = False
+        transport_healthy = False
+        next_refresh = 0.0
+        exec_request_id = None
+
+        def request_execution_state():
+            nonlocal exec_request_id, next_refresh
             from ibapi.execution import ExecutionFilter
 
+            next_refresh = time.monotonic() + 30
+            if ib_orders.begin_open_orders():
+                api.client.reqAllOpenOrders()
+            api.reqid += 1
+            exec_request_id = api.reqid
             filt = ExecutionFilter()
             filt.acctCode = api.account
-            api.client.reqExecutions(900001, filt)
+            api.client.reqExecutions(exec_request_id, filt)
+
+        def sync_ib():
+            begin_ib()
+            api.client.reqPositions()
+            request_execution_state()
             for symbol, contract in contracts:
                 api.reqid += 1
                 if "-" in symbol:
                     api.reqid_symbol_map[api.reqid] = symbol
                 api.client.reqContractDetails(api.reqid, contract)
 
+        def authenticated(p):
+            nonlocal initialized, transport_healthy
+            if initialized:
+                return
+            initialized = True
+            transport_healthy = True
+            update(authenticated=True, network=True)
+            sync_ib()
+
+        def socket_closed(p):
+            nonlocal initialized, transport_healthy
+            initialized = False
+            transport_healthy = False
+            ib_orders.reset_open_orders()
+            disconnect()
+
+        def refresh_external_orders(_event):
+            if transport_healthy and api.status and time.monotonic() >= next_refresh:
+                request_execution_state()
+
+        after(api, "connectionClosed", socket_closed)
+        gateway.event_engine.register(EVENT_TIMER, refresh_external_orders)
         after(api, "nextValidId", authenticated)
         for callback, flag in [
             ("accountDownloadEnd", "account_initialized"),
-            ("positionEnd", "positions_initialized"),
             ("openOrderEnd", "orders_initialized"),
-            ("execDetailsEnd", "trades_initialized"),
         ]:
             after(
                 api,
@@ -565,6 +599,11 @@ def instrument(gateway, kind, status, policy, collision_check, position_complete
                     else None
                 ),
             )
+
+        after(api, "openOrderEnd", lambda p: ib_orders.finish_open_orders())
+        after(api, "execDetailsEnd", lambda p: (
+            update(trades_initialized=True) if p.get("reqId") == exec_request_id else None
+        ))
 
         def finish_ib(p):
             if p.get("accountName") != api.account or not ib_batches:
@@ -596,16 +635,20 @@ def instrument(gateway, kind, status, policy, collision_check, position_complete
         after(api, "updatePortfolio", observe_portfolio)
 
         def ib_error(p):
+            nonlocal transport_healthy
             code = p.get("errorCode")
             if code in (502, 504, 1100, 1300):
+                transport_healthy = False
+                ib_orders.reset_open_orders()
                 disconnect()
                 update(state="WAITING_MANUAL", error_code=f"IB_{code}")
             elif code in (1101, 1102):
+                transport_healthy = True
                 # Recovery is not proof that prior snapshots are still current.
                 status.connecting(name)
                 update(network=True, authenticated=True)
-                begin_ib()
-                api.client.reqPositions()
+                sync_ib()
+                api.client.reqAccountUpdates(False, api.account)
                 api.client.reqAccountUpdates(True, api.account)
             elif code == 2104:
                 update(market_data_connected=True)

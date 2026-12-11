@@ -15,7 +15,7 @@ from vnpy.trader.object import OrderData, TradeData
 
 ENUMS = {"exchange": Exchange, "direction": Direction, "offset": Offset,
          "type": OrderType, "status": Status}
-EXTRA = ("source_account", "source_market", "trading_day", "time_in_force", "commission", "valid_until")
+EXTRA = ("source_account", "source_market", "source_order", "trading_day", "time_in_force", "commission", "valid_until")
 
 
 def encode(item):

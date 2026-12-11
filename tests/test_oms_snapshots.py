@@ -198,7 +198,7 @@ def test_ib_uses_matching_account_download_as_completion(tmp_path, monkeypatch):
         gateway = runtime.main.gateways["IB_LIVE"]
         api = gateway.api
         api.account = gateway.source_account = "TEST123"
-        for method in ("reqPositions", "reqOpenOrders", "reqExecutions"):
+        for method in ("reqPositions", "reqAllOpenOrders", "reqExecutions"):
             monkeypatch.setattr(api.client, method, lambda *args: None)
         api.nextValidId(1)
         api.updateAccountValue("NetLiquidation", "100", "USD", api.account)

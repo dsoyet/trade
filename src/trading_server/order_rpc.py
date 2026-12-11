@@ -93,7 +93,7 @@ class OrderRpc:
         candidate = self.cfg.get("venues", {}).get(gateway)
         if candidate is None or candidate["account"] != account:
             raise PermissionError("GATEWAY_OR_ACCOUNT_FORBIDDEN")
-        if self.runtime.entry(gateway)["kind"] not in {"binance_portfolio", "qmt"}:
+        if self.runtime.entry(gateway)["kind"] not in {"binance_portfolio", "ib", "qmt"}:
             raise PermissionError("GATEWAY_UNSUPPORTED")
         return candidate
 
@@ -109,11 +109,13 @@ class OrderRpc:
         actions = {op: SCOPES[op] in scopes and op in venue["actions"] for op in SCOPES}
         actions["submit"] &= enabled and self.public_key is not None and not (halted or revoked)
         actions["cancel"] &= enabled and self.public_key is not None and not revoked
+        if run.entry(gateway)["kind"] == "ib":
+            actions["submit"] = actions["cancel"] = False
         return {
             "ok": True, "actions": actions, "gateway": gateway, "account": account,
             "global_trading_enabled": run.policy.allow_trading, "gateway_trading_enabled": enabled,
             "new_orders_stopped": halted, "operator_approval_required": True,
-            "limits": {key: venue[key] for key in ("symbols", "max_volume", "max_notional", "per_minute")},
+            "limits": {key: venue.get(key) for key in ("symbols", "max_volume", "max_notional", "per_minute")},
         }
 
     def normalize(self, payload, cancel=False):
@@ -129,21 +131,23 @@ class OrderRpc:
         if cancel:
             return normalized
         try:
-            qmt = self.runtime.entry(payload["gateway"])["kind"] == "qmt"
+            kind = self.runtime.entry(payload["gateway"])["kind"]
         except (KeyError, StopIteration):
             raise PermissionError("GATEWAY_OR_ACCOUNT_FORBIDDEN") from None
-        if payload["direction"] not in {"LONG", "SHORT"} or payload["offset"] not in {"OPEN", "CLOSE"}:
+        offsets = {"NONE"} if kind == "ib" else {"OPEN", "CLOSE"}
+        if payload["direction"] not in {"LONG", "SHORT"} or payload["offset"] not in offsets:
             raise ValueError("UNSUPPORTED_DIRECTION_OR_OFFSET")
+        time_in_force = {"qmt": {"DAY"}, "ib": {"DAY", "GTC"}}.get(kind, {"GTC", "GTX"})
         if (payload["order_type"] != "LIMIT" or
-                payload["time_in_force"] not in ({"DAY"} if qmt else {"GTC", "GTX"})):
+                payload["time_in_force"] not in time_in_force):
             raise ValueError("UNSUPPORTED_ORDER_TYPE_OR_TIME_IN_FORCE")
         if any(type(payload[key]) is not bool for key in ("post_only", "reduce_only")):
             raise ValueError("BOOLEAN_REQUIRED")
         if payload["post_only"] != (payload["time_in_force"] == "GTX"):
             raise ValueError("POST_ONLY_REQUIRES_GTX")
-        if qmt and (payload["reduce_only"] or payload["post_only"]):
-            raise ValueError("QMT_ORDER_FLAGS_UNSUPPORTED")
-        if not qmt and payload["reduce_only"] != (payload["offset"] == "CLOSE"):
+        if kind in {"qmt", "ib"} and (payload["reduce_only"] or payload["post_only"]):
+            raise ValueError(f"{kind.upper()}_ORDER_FLAGS_UNSUPPORTED")
+        if kind == "binance_portfolio" and payload["reduce_only"] != (payload["offset"] == "CLOSE"):
             raise ValueError("CLOSE_REQUIRES_REDUCE_ONLY")
         return normalized | {key: format(decimal(payload[key]).normalize(), "f") for key in ("price", "volume")} | {
             key: payload[key] for key in ("post_only", "reduce_only")
@@ -154,21 +158,54 @@ class OrderRpc:
         from vnpy.trader.object import OrderRequest
 
         gate = self.runtime.main.gateways[order["gateway"]]
+        kind = self.runtime.entry(order["gateway"])["kind"]
         row = self.runtime.status.snapshot()[order["gateway"]]
         if row["state"] != "READY" or not row["account_initialized"]:
             raise PermissionError("GATEWAY_OR_ACCOUNT_NOT_READY")
         evidence = self.runtime.snapshots.view(order["gateway"], "accounts")
-        account = next((item for item in evidence["items"] if item.get("accountid") == order["account"]), None)
+        currency = "USD"
+        account_id = (f"{gate.api.account}.{currency}" if kind == "ib" else order["account"])
+        account = next((item for item in evidence["items"] if item.get("accountid") == account_id), None)
         received = evidence.get("confirmed_at") or evidence.get("data_at")
+        fresh_seconds = 240 if kind == "ib" else 45
         if (account is None or evidence["state"] != "live" or not received
-                or not 0 <= time() - datetime.fromisoformat(received).timestamp() <= 45):
+                or not 0 <= time() - datetime.fromisoformat(received).timestamp() <= fresh_seconds):
             raise PermissionError("ACCOUNT_DATA_NOT_FRESH")
-        if order["offset"] == "OPEN" and (account.get("available") is None or account["available"] <= 0):
+        needs_funds = order["offset"] == "OPEN" or kind == "ib" and order["direction"] == "LONG"
+        if needs_funds and (account.get("available") is None or account["available"] <= 0):
             raise PermissionError("NO_FRESH_AVAILABLE_FUNDS")
-        if order["vt_symbol"] not in permission["limits"]["symbols"]:
+        symbols = permission["limits"]["symbols"]
+        if (kind != "ib" or symbols is not None) and order["vt_symbol"] not in (symbols or ()):
             raise PermissionError("CONTRACT_FORBIDDEN")
         native_symbol, exchange = order["vt_symbol"].rsplit(".", 1)
-        if self.runtime.entry(order["gateway"])["kind"] == "qmt":
+        if kind == "ib":
+            contract = gate.api.contracts.get(order["vt_symbol"])
+            if contract is None or not row.get("orders_initialized"):
+                raise ValueError("IB_CONTRACT_OR_ORDERS_UNAVAILABLE")
+            if contract.product not in {Product.EQUITY, Product.ETF}:
+                raise ValueError("IB_US_STOCK_OR_ETF_REQUIRED")
+            price, volume = (decimal(order[key]) for key in ("price", "volume"))
+            tick = Decimal(str(contract.pricetick))
+            notional = price * volume
+            if not tick.is_finite() or tick <= 0 or price % tick or volume % 1:
+                raise ValueError("IB_INVALID_TICK_OR_WHOLE_SHARES")
+            for field, value in (("max_volume", volume), ("max_notional", notional)):
+                limit = permission["limits"][field]
+                if limit is not None and value > decimal(limit):
+                    raise PermissionError("ORDER_LIMIT_EXCEEDED")
+            req = OrderRequest(native_symbol, Exchange(exchange), Direction[order["direction"]],
+                               OrderType.LIMIT, volume, price, Offset.NONE)
+            params = gate.ib_orders.prepare(req, order["time_in_force"])
+            if params[0].currency != currency:
+                raise ValueError("IB_USD_CONTRACT_REQUIRED")
+            return gate, params, {
+                "contract": {"vt_symbol": contract.vt_symbol, "multiplier": "1", "quantity_unit": "shares",
+                             "price_tick": str(tick), "quantity_step": "1"},
+                "notional": format(notional, "f"), "notional_asset": currency, "margin_estimate": None,
+                "fee_estimate": None, "checks": {"permission": True, "contract_rules": True},
+                "unconfirmed": ["broker_acceptance", "fee", "dynamic_price_bands", "open_close_effect"],
+            }
+        if kind == "qmt":
             contract = self.runtime.main.get_contract(order["vt_symbol"])
             if contract is None or contract.gateway_name != order["gateway"]:
                 raise ValueError("CONTRACT_UNAVAILABLE")

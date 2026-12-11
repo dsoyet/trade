@@ -151,6 +151,10 @@ class CentralRpcEngine(RpcEngine):
             return readers[gateway_name](table)
         rows = [row for row in getattr(self.main_engine, "get_all_" + table)()
                 if row.gateway_name not in readers and (gateway_name is None or row.gateway_name == gateway_name)]
+        if table == "active_orders":
+            ib = {name: gate.ib_orders for name, gate in self.main_engine.gateways.items()
+                  if hasattr(gate, "ib_orders")}
+            rows = [row for row in rows if row.gateway_name not in ib or ib[row.gateway_name].active(row)]
         for view in readers.values():
             rows.extend(view(table))
         return rows
@@ -175,6 +179,12 @@ class CentralRpcEngine(RpcEngine):
         row = runtime.snapshot()["gateways"].get(gateway_name)
         if row is None:
             raise ValueError("UNKNOWN_GATEWAY")
+        if row["kind"] == "ib":
+            return {"order_types": ["LIMIT"], "time_in_force": ["DAY", "GTC"],
+                    "order_preview": True, "external_open_orders": "poll",
+                    "external_cancel": False, "quantity_unit": "shares",
+                    "trading_enabled": False,
+                    "trading_ready": row["state"] == "READY"}
         if row["kind"] != "qmt":
             return {}
         return {"asset_classes": ["stock", "ETF"], "order_types": ["LIMIT"],

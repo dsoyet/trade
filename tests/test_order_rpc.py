@@ -1,4 +1,5 @@
 from base64 import urlsafe_b64encode
+from datetime import datetime, timezone
 from time import time
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -87,3 +88,35 @@ def test_semantics_rejected_without_sending(tmp_path):
     ]:
         assert submit(rpc, ORDER | change, {})["error"] == code
     assert not gate.place_prepared_order.called
+
+
+def test_ib_gtc_preview_never_submits(tmp_path):
+    from vnpy.trader.constant import Product
+
+    rpc, gate, key, entry = setup_rpc(tmp_path)
+    entry["kind"] = "ib"
+    symbol = "AAPL-USD-STK.SMART"
+    rpc.cfg["venues"][G] = {"account": A, "actions": ["preview", "submit", "cancel"]}
+    rpc.runtime.status = SimpleNamespace(snapshot=lambda: {
+        G: {"state": "READY", "account_initialized": True, "orders_initialized": True},
+    })
+    rpc.runtime.snapshots = SimpleNamespace(view=lambda *_: {
+        "items": [{"accountid": "SIM_ACCOUNT.USD", "available": 100}],
+        "state": "live", "confirmed_at": datetime.now(timezone.utc).isoformat(),
+    })
+    gate.api = SimpleNamespace(account="SIM_ACCOUNT", contracts={
+        symbol: SimpleNamespace(product=Product.EQUITY, vt_symbol=symbol, pricetick=0.01),
+    })
+    gate.ib_orders = Mock()
+    gate.ib_orders.prepare.return_value = (SimpleNamespace(currency="USD"), object())
+    del rpc.prepare
+    order = ORDER | {"offset": "NONE", "time_in_force": "GTC", "post_only": False,
+                     "vt_symbol": symbol, "price": "100.01", "volume": "1"}
+    preview = rpc.call(SUBJECT, SCOPES, int(time()) + 60, "preview", order)
+    assert preview["ok"] and preview["normalized"]["time_in_force"] == "GTC"
+    assert not preview["can_submit"]
+    assert gate.ib_orders.prepare.call_args.args[1] == "GTC"
+    proof = signed(rpc, key, order)
+    assert submit(rpc, order, proof)["error"] == "TRADING_ACTION_FORBIDDEN"
+    gate.ib_orders.place_prepared_order.assert_not_called()
+    assert submit(rpc, order | {"time_in_force": "GTX"}, proof)["error"] == "UNSUPPORTED_ORDER_TYPE_OR_TIME_IN_FORCE"
