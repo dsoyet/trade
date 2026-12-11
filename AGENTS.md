@@ -1,5 +1,7 @@
 # trading-server
 
+通用规则见 [共享交易工程规范](https://github.com/dsoyet/share/blob/main/standards/trading-development.md)。交易审批与幂等逻辑跨 Gateway 复用，原生合约、交易规则与恢复能力在 Gateway 适配器中实现。禁止从老的直通 RPC 绕开授权和意图记录。
+
 - 复用 vn.py 的 MainEngine、EventEngine、OMS、Gateway 和 RpcService。GUI 和无界面服务共用 Runtime 和进程锁。
 - 先初始化独立运行目录，再导入 vn.py。保留 RPC 的网关归属、完整委托及成交 ID，以及初始化状态。空缓存可能表示查询尚未完成。
 - 自有时间字段使用带时区的 UTC 或明确单位的 Unix 时间戳，超时、行情年龄和租约使用单调时钟。保留原生 Gateway 与 OMS 时间语义，在 RPC 副本上转换为 UTC。仅按已确认的来源时区解释 naive 时间，来源不明时返回空值。新增时间转换应覆盖非 UTC 和夏令时边界。

@@ -167,7 +167,6 @@ class Runtime:
                     self.check_contract,
                     self.position_complete,
                     snapshots=self.snapshots,
-                    ib_market_contracts=entry.get("ib_market_contracts", ()),
                 )
                 if entry["kind"] in {"binance_portfolio", "binance_spot"}:
                     try:

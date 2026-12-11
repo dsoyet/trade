@@ -21,6 +21,7 @@ class Status:
                 market_data_connected=False,
                 user_stream_connected=False,
                 orders_initialized=False,
+                historical_orders_initialized=False,
                 trades_initialized=False,
                 last_tick=None,
                 error_code=None,
@@ -93,6 +94,7 @@ class Status:
             account_initialized=False,
             positions_initialized=False,
             orders_initialized=False,
+            historical_orders_initialized=False,
             trades_initialized=False,
             contracts_seen=False,
             market_data_connected=False,
@@ -110,6 +112,9 @@ class Status:
             authenticated=False,
             account_initialized=False,
             positions_initialized=False,
+            orders_initialized=False,
+            historical_orders_initialized=False,
+            trades_initialized=False,
             **extra,
         )
 

@@ -5,6 +5,7 @@ import sqlite3
 from contextlib import closing
 from dataclasses import fields
 from datetime import datetime
+from decimal import Decimal
 from enum import Enum
 from threading import RLock
 from time import monotonic
@@ -15,7 +16,9 @@ from vnpy.trader.object import OrderData, TradeData
 
 ENUMS = {"exchange": Exchange, "direction": Direction, "offset": Offset,
          "type": OrderType, "status": Status}
-EXTRA = ("source_account", "source_market", "source_order", "trading_day", "time_in_force", "commission", "valid_until")
+EXTRA = ("source_account", "source_market", "source_order", "order_ref", "perm_id", "native_symbol",
+         "contract_id", "trading_day",
+         "time_in_force", "commission", "valid_until")
 
 
 def encode(item):
@@ -26,6 +29,8 @@ def encode(item):
             value = value.name
         elif isinstance(value, datetime):
             value = value.isoformat()
+        elif isinstance(value, Decimal):
+            value = float(value)
         result[key] = value
     return json.dumps(result, allow_nan=False, sort_keys=True)
 
@@ -62,7 +67,7 @@ class ExecutionJournal:
             )""")
 
     def record(self, table, rows):
-        keys = [(self.gateway, row.source_account, table, row.trading_day or "",
+        keys = [(self.gateway, row.source_account, table, getattr(row, "trading_day", None) or "",
                  row.orderid if table == "orders" else row.tradeid, encode(row)) for row in rows]
         if not keys:
             return

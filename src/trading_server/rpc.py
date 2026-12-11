@@ -183,8 +183,10 @@ class CentralRpcEngine(RpcEngine):
             return {"order_types": ["LIMIT"], "time_in_force": ["DAY", "GTC"],
                     "order_preview": True, "external_open_orders": "poll",
                     "external_cancel": False, "quantity_unit": "shares",
-                    "trading_enabled": False,
-                    "trading_ready": row["state"] == "READY"}
+                    "trading_enabled": runtime.gateway_policies[gateway_name].allow_trading
+                    and runtime.entry(gateway_name).get("enable_trading", False),
+                    "trading_ready": row["state"] == "READY" and row["orders_initialized"]
+                    and row["trades_initialized"]}
         if row["kind"] != "qmt":
             return {}
         return {"asset_classes": ["stock", "ETF"], "order_types": ["LIMIT"],

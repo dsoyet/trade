@@ -236,7 +236,7 @@ def retry_ctp_authentication(gateway, update):
 
 
 def instrument(gateway, kind, status, policy, collision_check, position_complete, *,
-               snapshots, ib_market_contracts=()):
+               snapshots):
     name = gateway.gateway_name
     binance_local_zone = get_localzone() if kind.startswith("binance") else None
 
@@ -483,23 +483,13 @@ def instrument(gateway, kind, status, policy, collision_check, position_complete
         capture_ctp("positions", "reqQryInvestorPosition", "onRspQryInvestorPosition")
         retry_ctp_authentication(gateway, update)
     elif kind == "ib":
-        from vnpy.trader.constant import Exchange
-        from vnpy_ib.ib_gateway import generate_ib_contract
-
         api = gateway.api
         from vnpy.event import EVENT_TIMER
 
         from .ib_orders import instrument_ib_orders
 
-        ib_orders = instrument_ib_orders(gateway)
+        ib_orders = instrument_ib_orders(gateway, snapshots.path)
         before(gateway, "on_tick", lambda p: ib_has_quote(p["data"]))
-        contracts = []
-        for vt_symbol in ib_market_contracts:
-            symbol, exchange = vt_symbol.rsplit(".", 1)
-            contract = generate_ib_contract(symbol, Exchange(exchange))
-            if contract is None:
-                raise ValueError(f"Invalid IB market contract: {vt_symbol}")
-            contracts.append((symbol, contract))
 
         def unsubscribe(req):
             api.unsubscribe(req)
@@ -556,11 +546,7 @@ def instrument(gateway, kind, status, policy, collision_check, position_complete
             begin_ib()
             api.client.reqPositions()
             request_execution_state()
-            for symbol, contract in contracts:
-                api.reqid += 1
-                if "-" in symbol:
-                    api.reqid_symbol_map[api.reqid] = symbol
-                api.client.reqContractDetails(api.reqid, contract)
+            api.client.reqCompletedOrders(False)
 
         def authenticated(p):
             nonlocal initialized, transport_healthy
@@ -601,6 +587,7 @@ def instrument(gateway, kind, status, policy, collision_check, position_complete
             )
 
         after(api, "openOrderEnd", lambda p: ib_orders.finish_open_orders())
+        after(api, "completedOrdersEnd", lambda p: update(historical_orders_initialized=True))
         after(api, "execDetailsEnd", lambda p: (
             update(trades_initialized=True) if p.get("reqId") == exec_request_id else None
         ))
@@ -650,6 +637,11 @@ def instrument(gateway, kind, status, policy, collision_check, position_complete
                 sync_ib()
                 api.client.reqAccountUpdates(False, api.account)
                 api.client.reqAccountUpdates(True, api.account)
+                if code == 1101:
+                    previous_subscriptions = tuple(api.subscribed.values())
+                    api.subscribed.clear()
+                    for request in previous_subscriptions:
+                        api.subscribe(request)
             elif code == 2104:
                 update(market_data_connected=True)
 

@@ -47,11 +47,11 @@ def test_ib_recovery_restarts_every_native_snapshot(tmp_path, monkeypatch):
     policy = Mock()
     policy.redact.side_effect = lambda value: value
     instrument(gateway, "ib", status, policy, lambda *args: True,
-               lambda *args: None, snapshots=Mock(), ib_market_contracts=("AAPL-USD-STK.SMART",))
+               lambda *args: None, snapshots=Mock(path=tmp_path / "snapshots.sqlite3"))
     api = gateway.api
     api.nextValidId(100)
     api.openOrderEnd()
-    api.execDetailsEnd(api.reqid - 1)
+    api.execDetailsEnd(api.reqid)
     api.accountDownloadEnd(api.account)
     assert status.snapshot()["IB"]["state"] == "READY"
     assert status.snapshot()["IB"]["trades_initialized"]
@@ -60,10 +60,10 @@ def test_ib_recovery_restarts_every_native_snapshot(tmp_path, monkeypatch):
     assert not status.snapshot()["IB"]["trades_initialized"]
     assert api.client.reqAllOpenOrders.call_count == 2
     assert api.client.reqExecutions.call_count == 2
-    assert api.client.reqContractDetails.call_count == 2
+    assert api.client.reqCompletedOrders.call_count == 2
     api.client.reqAccountUpdates.assert_any_call(False, api.account)
     api.client.reqAccountUpdates.assert_called_with(True, api.account)
-    for callback in (api.openOrderEnd, lambda: api.execDetailsEnd(api.reqid - 1),
+    for callback in (api.openOrderEnd, lambda: api.execDetailsEnd(api.reqid),
                      lambda: api.accountDownloadEnd(api.account)):
         callback()
     row = status.snapshot()["IB"]
@@ -84,10 +84,10 @@ def test_ib_external_open_orders_are_visible_but_never_cancelable(tmp_path, monk
 
     monkeypatch.chdir(tmp_path)
     gateway = IbGateway(EventEngine(), "IB")
-    gateway.on_order = Mock()
+    observed = gateway.on_order = Mock()
     api = gateway.api
     api.account, api.clientid = "SIM_ACCOUNT", 21
-    ib_orders = instrument_ib_orders(gateway)
+    ib_orders = instrument_ib_orders(gateway, tmp_path / "snapshots.sqlite3")
     native = Order()
     native.account, native.clientId, native.permId = api.account, 0, 847
     native.orderType, native.action, native.tif, native.orderRef = "LMT", "BUY", "GTC", "mobile-reference"
@@ -97,10 +97,50 @@ def test_ib_external_open_orders_are_visible_but_never_cancelable(tmp_path, monk
     ib_orders.begin_open_orders()
     api.openOrder(999, contract, native, OrderState())
     ib_orders.finish_open_orders()
-    order = gateway.on_order.call_args.args[0]
+    order = observed.call_args.args[0]
     assert order.orderid == "external-847" and order.time_in_force == "GTC"
     assert ib_orders.active(order) and order.source_order == "external"
     assert api.orderid == 999
     ib_orders.begin_open_orders()
     ib_orders.finish_open_orders()
     assert not ib_orders.active(order)
+    assert not ib_orders.cancelable(order)
+    assert ib_orders.execution_view("orders")[0].orderid == order.orderid
+
+
+def test_ib_dynamic_contract_and_native_gtc_quantity(tmp_path, monkeypatch):
+    from decimal import Decimal
+
+    from ibapi.contract import ContractDetails
+    from vnpy.event import EventEngine
+    from vnpy.trader.constant import Direction, Exchange, OrderType
+    from vnpy.trader.object import OrderRequest
+    from vnpy_ib import IbGateway
+
+    from trading_server.ib_orders import instrument_ib_orders
+
+    monkeypatch.chdir(tmp_path)
+    gateway = IbGateway(EventEngine(), "IB")
+    api = gateway.api
+    api.account, api.clientid, api.status = "SIM_ACCOUNT", 21, True
+    api.client = Mock()
+    state = instrument_ib_orders(gateway)
+
+    def load(reqid, contract):
+        assert contract.symbol == "SGOV" and contract.exchange == "SMART"
+        details = ContractDetails()
+        details.contract = contract
+        details.contract.conId = 101
+        details.minTick = 0.01
+        details.minSize = details.sizeIncrement = Decimal("0.0001")
+        pending, rows = state.requests[reqid]
+        rows.append(details)
+        pending.set()
+
+    api.client.reqContractDetails.side_effect = load
+    request = OrderRequest("SGOV-USD-STK", Exchange.SMART, Direction.LONG, OrderType.LIMIT,
+                           Decimal("0.0031"), Decimal("100.01"))
+    contract, order, rules = state.prepare(request, "GTC")
+    assert contract.conId == 101 and order.tif == "GTC"
+    assert order.totalQuantity == Decimal("0.0031") and rules["quantity_step"] == "0.0001"
+    api.client.placeOrder.assert_not_called()

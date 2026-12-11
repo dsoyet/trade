@@ -51,15 +51,6 @@ class OrderRpc:
         self.cfg = cfg
         self.path = Path(runtime.root) / "order-intents.sqlite3"
         os.close(os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600))
-        self.public_key = None
-        if cfg.get("operator_public_key"):
-            from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-            from cryptography.hazmat.primitives.serialization import load_pem_public_key
-
-            key = load_pem_public_key(Path(cfg["operator_public_key"]).read_bytes())
-            if not isinstance(key, Ed25519PublicKey):
-                raise ValueError("ED25519_OPERATOR_KEY_REQUIRED")
-            self.public_key = key
         with closing(self.connect()) as db, db:
             db.execute("""CREATE TABLE IF NOT EXISTS intents (
                 id TEXT PRIMARY KEY, action TEXT NOT NULL, actor TEXT NOT NULL,
@@ -93,7 +84,7 @@ class OrderRpc:
         candidate = self.cfg.get("venues", {}).get(gateway)
         if candidate is None or candidate["account"] != account:
             raise PermissionError("GATEWAY_OR_ACCOUNT_FORBIDDEN")
-        if self.runtime.entry(gateway)["kind"] not in {"binance_portfolio", "ib", "qmt"}:
+        if self.runtime.entry(gateway)["kind"] not in {"binance_portfolio", "ib"}:
             raise PermissionError("GATEWAY_UNSUPPORTED")
         return candidate
 
@@ -107,15 +98,13 @@ class OrderRpc:
         halted = self.cfg.get("stop_new_orders", True) or Path(self.cfg["stop_file"]).exists()
         revoked = Path(self.cfg["revoke_file"]).exists()
         actions = {op: SCOPES[op] in scopes and op in venue["actions"] for op in SCOPES}
-        actions["submit"] &= enabled and self.public_key is not None and not (halted or revoked)
-        actions["cancel"] &= enabled and self.public_key is not None and not revoked
-        if run.entry(gateway)["kind"] == "ib":
-            actions["submit"] = actions["cancel"] = False
+        actions["submit"] &= enabled and not (halted or revoked)
+        actions["cancel"] &= enabled and not revoked
         return {
             "ok": True, "actions": actions, "gateway": gateway, "account": account,
             "global_trading_enabled": run.policy.allow_trading, "gateway_trading_enabled": enabled,
             "new_orders_stopped": halted, "operator_approval_required": True,
-            "limits": {key: venue.get(key) for key in ("symbols", "max_volume", "max_notional", "per_minute")},
+
         }
 
     def normalize(self, payload, cancel=False):
@@ -162,8 +151,20 @@ class OrderRpc:
         row = self.runtime.status.snapshot()[order["gateway"]]
         if row["state"] != "READY" or not row["account_initialized"]:
             raise PermissionError("GATEWAY_OR_ACCOUNT_NOT_READY")
+        native_symbol, exchange = order["vt_symbol"].rsplit(".", 1)
+        if kind == "ib":
+            if not row["orders_initialized"] or not row["trades_initialized"]:
+                raise PermissionError("IB_EXECUTIONS_NOT_INITIALIZED")
+            positions = self.runtime.snapshots.view(order["gateway"], "positions")
+            if positions["state"] != "live":
+                raise PermissionError("IB_POSITION_DATA_NOT_LIVE")
+            price, volume = (decimal(order[key]) for key in ("price", "volume"))
+            req = OrderRequest(native_symbol, Exchange(exchange), Direction[order["direction"]],
+                               OrderType.LIMIT, volume, price, Offset.NONE)
+            params = gate.ib_orders.prepare(req, order["time_in_force"])
+            ib_contract, _, rules = params
         evidence = self.runtime.snapshots.view(order["gateway"], "accounts")
-        currency = "USD"
+        currency = ib_contract.currency if kind == "ib" else None
         account_id = (f"{gate.api.account}.{currency}" if kind == "ib" else order["account"])
         account = next((item for item in evidence["items"] if item.get("accountid") == account_id), None)
         received = evidence.get("confirmed_at") or evidence.get("data_at")
@@ -174,56 +175,15 @@ class OrderRpc:
         needs_funds = order["offset"] == "OPEN" or kind == "ib" and order["direction"] == "LONG"
         if needs_funds and (account.get("available") is None or account["available"] <= 0):
             raise PermissionError("NO_FRESH_AVAILABLE_FUNDS")
-        symbols = permission["limits"]["symbols"]
-        if (kind != "ib" or symbols is not None) and order["vt_symbol"] not in (symbols or ()):
-            raise PermissionError("CONTRACT_FORBIDDEN")
-        native_symbol, exchange = order["vt_symbol"].rsplit(".", 1)
         if kind == "ib":
-            contract = gate.api.contracts.get(order["vt_symbol"])
-            if contract is None or not row.get("orders_initialized"):
-                raise ValueError("IB_CONTRACT_OR_ORDERS_UNAVAILABLE")
-            if contract.product not in {Product.EQUITY, Product.ETF}:
-                raise ValueError("IB_US_STOCK_OR_ETF_REQUIRED")
-            price, volume = (decimal(order[key]) for key in ("price", "volume"))
-            tick = Decimal(str(contract.pricetick))
-            notional = price * volume
-            if not tick.is_finite() or tick <= 0 or price % tick or volume % 1:
-                raise ValueError("IB_INVALID_TICK_OR_WHOLE_SHARES")
-            for field, value in (("max_volume", volume), ("max_notional", notional)):
-                limit = permission["limits"][field]
-                if limit is not None and value > decimal(limit):
-                    raise PermissionError("ORDER_LIMIT_EXCEEDED")
-            req = OrderRequest(native_symbol, Exchange(exchange), Direction[order["direction"]],
-                               OrderType.LIMIT, volume, price, Offset.NONE)
-            params = gate.ib_orders.prepare(req, order["time_in_force"])
-            if params[0].currency != currency:
-                raise ValueError("IB_USD_CONTRACT_REQUIRED")
+            multiplier = Decimal(str(ib_contract.multiplier or "1"))
             return gate, params, {
-                "contract": {"vt_symbol": contract.vt_symbol, "multiplier": "1", "quantity_unit": "shares",
-                             "price_tick": str(tick), "quantity_step": "1"},
-                "notional": format(notional, "f"), "notional_asset": currency, "margin_estimate": None,
+                "contract": {"vt_symbol": req.vt_symbol, "con_id": ib_contract.conId,
+                             "multiplier": str(multiplier), **rules},
+                "notional": format(price * volume * multiplier, "f"), "notional_asset": currency,
+                "margin_estimate": None,
                 "fee_estimate": None, "checks": {"permission": True, "contract_rules": True},
                 "unconfirmed": ["broker_acceptance", "fee", "dynamic_price_bands", "open_close_effect"],
-            }
-        if kind == "qmt":
-            contract = self.runtime.main.get_contract(order["vt_symbol"])
-            if contract is None or contract.gateway_name != order["gateway"]:
-                raise ValueError("CONTRACT_UNAVAILABLE")
-            price, volume = (decimal(order[key]) for key in ("price", "volume"))
-            notional = price * volume
-            if volume > decimal(permission["limits"]["max_volume"]) or notional > decimal(permission["limits"]["max_notional"]):
-                raise PermissionError("ORDER_LIMIT_EXCEEDED")
-            req = OrderRequest(native_symbol, Exchange(exchange), Direction[order["direction"]],
-                               OrderType.LIMIT, volume, price, Offset[order["offset"]])
-            if not row.get("trading_ready"):
-                raise PermissionError("QMT_TRADE_NOT_READY")
-            gate.check_execution_funds(req)
-            return gate, gate.prepare_order(req), {
-                "contract": {"vt_symbol": contract.vt_symbol, "multiplier": "1", "quantity_unit": "shares",
-                             "price_tick": str(contract.pricetick), "quantity_step": "1"},
-                "notional": format(notional, "f"), "notional_asset": "CNY", "margin_estimate": None,
-                "fee_estimate": None, "checks": {"permission": True, "contract_rules": True, "local_limits": True},
-                "unconfirmed": ["broker_acceptance", "fee", "broker_lot_and_price_bands"],
             }
         contract = gate.get_contract_by_symbol(native_symbol)
         if exchange != "GLOBAL" or contract is None or contract.product != Product.SWAP:
@@ -233,7 +193,7 @@ class OrderRpc:
         price, volume = (decimal(order[key]) for key in ("price", "volume"))
         size = Decimal(str(contract.size))
         notional = price * volume * size
-        if size <= 0 or volume > decimal(permission["limits"]["max_volume"]) or notional > decimal(permission["limits"]["max_notional"]):
+        if size <= 0:
             raise PermissionError("ORDER_LIMIT_EXCEEDED")
         req = OrderRequest(native_symbol, Exchange.GLOBAL, Direction[order["direction"]], OrderType.LIMIT,
                            volume, price, Offset[order["offset"]])
@@ -247,7 +207,7 @@ class OrderRpc:
                          "price_tick": str(contract.pricetick), "quantity_step": str(contract.min_volume)},
             "quote": quote, "notional": format(notional, "f"), "notional_asset": gate.rules[params["symbol"]]["quoteAsset"],
             "margin_estimate": None, "fee_estimate": None,
-            "checks": {"permission": True, "contract_rules": True, "local_limits": True, "fresh_account": True},
+            "checks": {"permission": True, "contract_rules": True, "fresh_account": True},
             "unconfirmed": ["exchange_acceptance", "incremental_margin", "fee", "matching_engine_price_bands"],
         }
 
@@ -259,8 +219,9 @@ class OrderRpc:
         evidence = json.loads(row["evidence"])
         key = evidence.get("order_key")
         status = row["status"]
-        if key and status not in FINAL and hasattr(gate, "reconcile_intent"):
-            update = gate.reconcile_intent(key, row["action"])
+        adapter = getattr(gate, "ib_orders", gate)
+        if key and status not in FINAL and hasattr(adapter, "reconcile_intent"):
+            update = adapter.reconcile_intent(key, row["action"])
             if update is not None:
                 status, vt_orderid = update
                 evidence.update(vt_orderid=vt_orderid)
@@ -287,80 +248,112 @@ class OrderRpc:
                 self.audit(db, row["actor"], row["action"], dict(row), status, row["id"])
         return {"ok": status != "REJECTED", "request_id": row["id"], "state": status, **evidence}
 
-    def verify_approval(self, actor, action, order, approval):
-        from base64 import b64decode
-        from cryptography.exceptions import InvalidSignature
+    def get_trading_protocol(self):
+        return {"version": 1, "durable_request_ids": True, "oauth_confirmation": True,
+                "gateways": sorted(self.cfg["venues"])}
 
+    def get_trading_permissions(self, gateway, account, actor, scopes):
         try:
-            expiry = approval["expires"]
-            if type(expiry) is not int or not time() < expiry <= time() + 300:
-                raise ValueError
-            message = canonical(["trading-order-v2", actor, action, order, expiry]).encode()
-            self.public_key.verify(b64decode(approval["signature"], altchars=b"-_", validate=True), message)
-        except (ValueError, AttributeError, KeyError, TypeError, InvalidSignature):
-            raise PermissionError("INVALID_OPERATOR_APPROVAL") from None
+            return self.permissions(actor, scopes, int(time()) + 30, gateway, account)
+        except PermissionError as exc:
+            return {"ok": False, "error": str(exc)}
 
-    def call(self, actor, scopes, expires, action, payload, approval=None):
-        clean = {}
+    def intent(self, action, payload, reference):
+        if action == "cancel":
+            return self.normalize(payload | {"client_order_id": reference}, cancel=True)
+        if action != "submit":
+            raise ValueError("UNSUPPORTED_ACTION")
+        native = dict(payload)
+        symbol = native.pop("symbol")
+        exchange = native.pop("exchange")
+        native.pop("reference", None)
+        native.setdefault("post_only", False)
+        native.setdefault("reduce_only", False)
+        return self.normalize(native | {"client_order_id": reference, "vt_symbol": f"{symbol}.{exchange}"})
+
+    def cancel_target(self, order):
+        row = self.runtime.status.snapshot()[order["gateway"]]
+        if row["state"] != "READY" or not row["account_initialized"] or not row["orders_initialized"]:
+            raise PermissionError("GATEWAY_OR_ACCOUNT_NOT_READY")
+        gate = self.runtime.main.gateways[order["gateway"]]
+        native = self.runtime.main.get_order(order["vt_orderid"])
+        if native is None or native.gateway_name != order["gateway"] or not native.is_active():
+            raise ValueError("ACTIVE_ORDER_NOT_FOUND")
+        if hasattr(gate, "ib_orders") and not gate.ib_orders.cancelable(native):
+            raise PermissionError("IB_ORDER_NOT_OWNED_BY_CLIENT")
+        return gate, native
+
+    def preview_trading_intent(self, action, payload, actor):
         try:
+            order = self.intent(action, payload, "preview")
+            permission = self.permissions(actor, ["trading:preview"], int(time()) + 30,
+                                          order["gateway"], order["account"])
+            if not permission["actions"]["preview"]:
+                raise PermissionError("TRADING_ACTION_FORBIDDEN")
+            if action == "cancel":
+                _, native = self.cancel_target(order)
+                details = {"vt_orderid": native.vt_orderid, "vt_symbol": native.vt_symbol,
+                           "status": native.status.name}
+            else:
+                _, _, details = self.prepare(order, permission)
+            return {"valid": True, "details": details}
+        except (ValueError, PermissionError, KeyError, TypeError, InvalidOperation, RuntimeError) as exc:
+            return {"valid": False, "code": self.error_code(exc)}
+
+    @staticmethod
+    def error_code(exc):
+        code = str(exc)
+        return code if re.fullmatch(r"[A-Z0-9_]{3,90}", code) else "TRADING_VALIDATION_FAILED"
+
+    def execute_trading_intent(self, request_id, action, payload, approval):
+        try:
+            actor, expires, digest = (approval[name] for name in ("actor", "expires", "digest"))
+            if not re.fullmatch(r"[0-9a-f]{32}", request_id) or type(expires) is not int:
+                raise PermissionError("INVALID_CONFIRMATION")
+            message = canonical(["trading-mcp-approval-v1", request_id, actor, action, payload, expires])
+            if digest != sha256(message.encode()).hexdigest():
+                raise PermissionError("INVALID_CONFIRMATION")
+            order = self.intent(action, payload, request_id)
+            scopes = [SCOPES[action]]
             self.scope(actor, scopes, expires, action)
-            if action == "permissions":
-                return self.permissions(actor, scopes, expires, payload["gateway"], payload["account"])
-            clean = self.normalize(payload, cancel=action == "cancel")
-            permission = self.permissions(actor, scopes, expires, clean["gateway"], clean["account"])
+            if expires > time() + 300:
+                raise PermissionError("INVALID_CONFIRMATION")
+            permission = self.permissions(actor, scopes, expires, order["gateway"], order["account"])
             if not permission["actions"][action]:
                 raise PermissionError("TRADING_ACTION_FORBIDDEN")
-            if action == "preview":
-                _, _, details = self.prepare(clean, permission)
-                with closing(self.connect()) as db, db:
-                    self.audit(db, actor, action, clean, "PREVIEW_VALID")
-                return {"ok": True, "normalized": clean, **details, "can_submit": permission["actions"]["submit"],
-                        "operator_approval_required": True}
-            return self.execute(actor, scopes, expires, action, payload, clean, permission, approval)
-        except (ValueError, PermissionError, KeyError, InvalidOperation, RuntimeError) as exc:
-            code = exc.args[0] if type(exc) in {PermissionError, ValueError, RuntimeError} and exc.args else ""
-            if not isinstance(code, str) or not re.fullmatch(r"[A-Z0-9_]{3,90}", code):
-                code = "TRADING_VALIDATION_FAILED"
-            with closing(self.connect()) as db, db:
-                self.audit(db, actor, action, clean, code)
-            return {"ok": False, "state": "REJECTED", "error": code, "can_submit": False}
+            return self.execute(actor, scopes, expires, action, payload, order, permission, request_id)
+        except (ValueError, PermissionError, KeyError, TypeError, InvalidOperation, RuntimeError) as exc:
+            return {"ok": False, "state": "REJECTED", "code": self.error_code(exc)}
 
-    def execute(self, actor, scopes, expires, action, payload, order, permission, approval):
-        digest = sha256(canonical([action, order["gateway"], order["account"], order["client_order_id"]]).encode()).hexdigest()
+    def get_trading_operation(self, request_id, actor):
+        if not isinstance(request_id, str):
+            return {"state": "UNKNOWN"}
+        with closing(self.connect()) as db, db:
+            row = db.execute("SELECT * FROM intents WHERE id=? AND actor=?", (request_id, actor)).fetchone()
+            if row is None:
+                return {"state": "UNKNOWN"}
+            return self.result(db, row, self.runtime.main.gateways[row["gateway"]])
+
+    def execute(self, actor, scopes, expires, action, payload, order, permission, request_id):
+        digest = request_id
         gate = self.runtime.main.gateways[order["gateway"]]
-        qmt = hasattr(gate, "reconcile_intent")
+        ib = hasattr(gate, "ib_orders")
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             existing = db.execute("SELECT * FROM intents WHERE id=?", (digest,)).fetchone()
             if existing:
-                if existing["actor"] != actor or existing["normalized"] != canonical(order):
+                if (existing["actor"] != actor or existing["action"] != action
+                        or existing["normalized"] != canonical(order) or existing["raw"] != canonical(payload)):
                     raise PermissionError("CONFLICTING_CLIENT_ORDER_ID")
                 return self.result(db, existing, gate)
-            self.verify_approval(actor, action, order, approval)
-            rate = db.execute("SELECT COUNT(*) FROM intents WHERE gateway=? AND account=? AND action=? AND created>=?",
-                              (order["gateway"], order["account"], action,
-                               datetime.fromtimestamp(time()-60, timezone.utc).isoformat())).fetchone()[0]
-            if rate >= permission["limits"]["per_minute"]:
-                raise PermissionError("TRADING_RATE_LIMIT")
             if action == "submit":
                 gate, params, checks = self.prepare(order, permission)
-                venue_id = "ct" + digest[:20 if qmt else 28]
-                key = venue_id if qmt else params["symbol"] + ":" + venue_id
+                venue_id = "ct" + digest[:28]
+                key = venue_id if ib else params["symbol"] + ":" + venue_id
             else:
-                row = self.runtime.status.snapshot()[order["gateway"]]
-                if row["state"] != "READY" or not row["account_initialized"]:
-                    raise PermissionError("GATEWAY_OR_ACCOUNT_NOT_READY")
-                if qmt:
-                    native = next((item for item in gate.execution_view("active_orders")
-                                   if item.vt_orderid == order["vt_orderid"]), None)
-                else:
-                    native = self.runtime.main.get_order(order["vt_orderid"])
-                if native is None or native.gateway_name != order["gateway"] or not native.is_active():
-                    raise ValueError("ACTIVE_ORDER_NOT_FOUND")
-                if native.vt_symbol not in permission["limits"]["symbols"]:
-                    raise PermissionError("CONTRACT_FORBIDDEN")
+                gate, native = self.cancel_target(order)
                 key, checks = native.orderid, {"owned_gateway_account": True, "active_order": True}
-            evidence = {"order_key": key, "vt_orderid": (None if qmt and action == "submit" else order["gateway"] + "." + key),
+            evidence = {"order_key": key, "vt_orderid": (None if ib and action == "submit" else order["gateway"] + "." + key),
                         "gateway_received": False, "checks": checks.get("checks", checks)}
             db.execute("INSERT INTO intents VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                        (digest, action, actor, order["gateway"], order["account"], order["client_order_id"],
@@ -371,7 +364,9 @@ class OrderRpc:
             if not self.permissions(actor, scopes, expires, order["gateway"], order["account"])["actions"][action]:
                 raise PermissionError("TRADING_ACTION_FORBIDDEN")
             if action == "submit":
-                gate.place_prepared_order(params, venue_id)
+                (gate.ib_orders if ib else gate).place_prepared_order(params, venue_id)
+            elif ib:
+                gate.ib_orders.cancel(native)
             else:
                 gate.cancel_order(native.create_cancel_request())
             evidence["gateway_received"] = True
@@ -402,7 +397,15 @@ class LocalOrderListener:
                     raw = self.rfile.readline(32769)
                     if len(raw) > 32768 or not raw.endswith(b"\n"):
                         return
-                    result = engine.call(**json.loads(raw))
+                    request = json.loads(raw)
+                    allowed = {
+                        "get_trading_protocol": engine.get_trading_protocol,
+                        "get_trading_permissions": engine.get_trading_permissions,
+                        "preview_trading_intent": engine.preview_trading_intent,
+                        "execute_trading_intent": engine.execute_trading_intent,
+                        "get_trading_operation": engine.get_trading_operation,
+                    }
+                    result = allowed[request["method"]](*request["args"])
                 except (OSError, TypeError, ValueError, KeyError):
                     result = {"ok": False, "error": "ORDER_RPC_INVALID"}
                 self.wfile.write((canonical(result) + "\n").encode())
