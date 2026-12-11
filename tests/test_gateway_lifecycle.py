@@ -200,7 +200,7 @@ def test_binance_checks_never_change_modes(hedge, margin, ok):
     assert len(http.calls) == 3
 
 
-def test_original_currency_available_and_ib_account_filter(tmp_path):
+def test_original_currency_available_and_ib_account_filter(tmp_path, monkeypatch):
     runtime = Runtime(configuration(tmp_path, 4, native=True))
     try:
         ctp = runtime.main.gateways["CTP_LIVE"]
@@ -248,6 +248,10 @@ def test_original_currency_available_and_ib_account_filter(tmp_path):
         assert runtime.main.get_all_orders()[0].source_account == "TEST_IB"
         ib.api.accountDownloadEnd("OTHER")
         assert not runtime.status.snapshot()["IB_LIVE"]["account_initialized"]
+        for method in ("reqPositions", "reqAllOpenOrders", "reqExecutions", "reqCompletedOrders"):
+            monkeypatch.setattr(ib.api.client, method, lambda *args: None)
+        ib.api.nextValidId(1)
+        ib.api.updateAccountValue("NetLiquidation", "100", "USD", "TEST_IB")
         ib.api.accountDownloadEnd("TEST_IB")
         assert runtime.status.snapshot()["IB_LIVE"]["account_initialized"]
     finally:

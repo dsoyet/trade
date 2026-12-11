@@ -52,6 +52,7 @@ def test_ib_recovery_restarts_every_native_snapshot(tmp_path, monkeypatch):
     api.nextValidId(100)
     api.openOrderEnd()
     api.execDetailsEnd(api.reqid)
+    api.updateAccountValue("NetLiquidation", "100", "USD", api.account)
     api.accountDownloadEnd(api.account)
     assert status.snapshot()["IB"]["state"] == "READY"
     assert status.snapshot()["IB"]["trades_initialized"]
@@ -63,6 +64,7 @@ def test_ib_recovery_restarts_every_native_snapshot(tmp_path, monkeypatch):
     assert api.client.reqCompletedOrders.call_count == 2
     api.client.reqAccountUpdates.assert_any_call(False, api.account)
     api.client.reqAccountUpdates.assert_called_with(True, api.account)
+    api.updateAccountValue("NetLiquidation", "100", "USD", api.account)
     for callback in (api.openOrderEnd, lambda: api.execDetailsEnd(api.reqid),
                      lambda: api.accountDownloadEnd(api.account)):
         callback()

@@ -191,7 +191,15 @@ def test_portfolio_deduplicated_read_keeps_the_accepted_callback(tmp_path, monke
         runtime.close()
 
 
-def test_ib_uses_matching_account_download_as_completion(tmp_path, monkeypatch):
+def test_ib_refresh_confirms_unchanged_account_only_after_a_complete_download(tmp_path, monkeypatch):
+    from unittest.mock import Mock, call
+
+    from vnpy.event import EVENT_TIMER, Event
+
+    from trading_server import gateways
+
+    clock = [0]
+    monkeypatch.setattr(gateways, "time", SimpleNamespace(monotonic=lambda: clock[0]))
     cfg = configuration(tmp_path, count=4, native=True)
     runtime = Runtime(cfg)
     try:
@@ -200,6 +208,13 @@ def test_ib_uses_matching_account_download_as_completion(tmp_path, monkeypatch):
         api.account = gateway.source_account = "TEST123"
         for method in ("reqPositions", "reqAllOpenOrders", "reqExecutions", "reqCompletedOrders"):
             monkeypatch.setattr(api.client, method, lambda *args: None)
+        subscribe = Mock()
+        monkeypatch.setattr(api.client, "reqAccountUpdates", subscribe)
+        api.status = True
+        refresh = next(handler for handler in gateway.event_engine._handlers[EVENT_TIMER]
+                       if handler.__name__ == "refresh_native_state")
+        def account_view():
+            return runtime.snapshots.view("IB_LIVE", "accounts")
         api.nextValidId(1)
         api.updateAccountValue("NetLiquidation", "100", "USD", api.account)
         api.accountDownloadEnd("OTHER")
@@ -208,5 +223,28 @@ def test_ib_uses_matching_account_download_as_completion(tmp_path, monkeypatch):
         wait_for(lambda: runtime.snapshots.view("IB_LIVE", "accounts")["snapshot_at"])
         assert runtime.snapshots.view("IB_LIVE", "accounts")["record_count"] == 1
         assert runtime.snapshots.view("IB_LIVE", "positions")["record_count"] == 0
+        first = account_view()
+        clock[0] = 119
+        refresh(Event(EVENT_TIMER))
+        subscribe.assert_not_called()
+        clock[0] = 120
+        refresh(Event(EVENT_TIMER))
+        refresh(Event(EVENT_TIMER))
+        assert subscribe.call_args_list == [call(False, api.account), call(True, api.account)]
+        api.updateAccountValue("NetLiquidation", "100", "USD", api.account)
+        api.accountDownloadEnd("OTHER")
+        assert account_view()["confirmed_at"] == first["confirmed_at"]
+        api.accountDownloadEnd(api.account)
+        renewed = account_view()
+        assert renewed["state"] == "live"
+        assert renewed["confirmed_at"] > first["confirmed_at"]
+        assert renewed["data_at"] == first["data_at"]
+        clock[0] = 240
+        refresh(Event(EVENT_TIMER))
+        api.updateAccountValue("accountReady", "false", "", api.account)
+        api.updateAccountValue("NetLiquidation", "100", "USD", api.account)
+        api.accountDownloadEnd(api.account)
+        assert account_view()["state"] == "cached"
+        assert account_view()["confirmed_at"] == first["confirmed_at"]
     finally:
         runtime.close()

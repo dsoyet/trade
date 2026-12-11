@@ -278,8 +278,10 @@ def instrument(gateway, kind, status, policy, collision_check, position_complete
     def finish(table, token, rows, trading_day=None):
         selected = [row for row in rows.values()
                     if table != "positions" or float(row.get("volume") or 0)]
-        if not snapshots.complete(name, table, token, selected, trading_day):
-            snapshots.fail(name, table, token)
+        if snapshots.complete(name, table, token, selected, trading_day):
+            return True
+        snapshots.fail(name, table, token)
+        return False
     for event_method in (
         "on_account",
         "on_position",
@@ -517,17 +519,30 @@ def instrument(gateway, kind, status, policy, collision_check, position_complete
             lambda p: getattr(p.get("execution"), "acctNumber", None) == api.account,
         )
         after(api, "connectAck", lambda p: update(network=True))
+        initialized = False
+        transport_healthy = False
+        next_refresh = 0.0
+        next_account_refresh = 0.0
+        account_batch_ready = True
+        exec_request_id = None
+        account_lock = RLock()
+
         def begin_ib():
+            nonlocal next_account_refresh, account_batch_ready
+            next_account_refresh = time.monotonic() + 120
+            account_batch_ready = True
             api.accounts.clear()
             ib_batches.clear()
             ib_batches.update({
                 table: (snapshots.begin(name, table), {}) for table in ("accounts", "positions")
             })
 
-        initialized = False
-        transport_healthy = False
-        next_refresh = 0.0
-        exec_request_id = None
+        def refresh_account_download():
+            # IB only streams changed values after the initial full download.
+            with account_lock:
+                api.client.reqAccountUpdates(False, api.account)
+                begin_ib()
+                api.client.reqAccountUpdates(True, api.account)
 
         def request_execution_state():
             nonlocal exec_request_id, next_refresh
@@ -561,30 +576,23 @@ def instrument(gateway, kind, status, policy, collision_check, position_complete
             nonlocal initialized, transport_healthy
             initialized = False
             transport_healthy = False
+            ib_batches.clear()
             ib_orders.reset_open_orders()
             disconnect()
 
-        def refresh_external_orders(_event):
-            if transport_healthy and api.status and time.monotonic() >= next_refresh:
+        def refresh_native_state(_event):
+            if not transport_healthy or not api.status or not api.account:
+                return
+            now = time.monotonic()
+            if now >= next_account_refresh:
+                refresh_account_download()
+            if now >= next_refresh:
                 request_execution_state()
 
         after(api, "connectionClosed", socket_closed)
-        gateway.event_engine.register(EVENT_TIMER, refresh_external_orders)
+        gateway.event_engine.register(EVENT_TIMER, refresh_native_state)
         after(api, "nextValidId", authenticated)
-        for callback, flag in [
-            ("accountDownloadEnd", "account_initialized"),
-            ("openOrderEnd", "orders_initialized"),
-        ]:
-            after(
-                api,
-                callback,
-                lambda p, flag=flag: (
-                    update(**{flag: True})
-                    if flag != "account_initialized"
-                    or p.get("accountName") == api.account
-                    else None
-                ),
-            )
+        after(api, "openOrderEnd", lambda p: update(orders_initialized=True))
 
         after(api, "openOrderEnd", lambda p: ib_orders.finish_open_orders())
         after(api, "completedOrdersEnd", lambda p: update(historical_orders_initialized=True))
@@ -592,15 +600,27 @@ def instrument(gateway, kind, status, policy, collision_check, position_complete
             update(trades_initialized=True) if p.get("reqId") == exec_request_id else None
         ))
 
+        def observe_account_ready(p):
+            nonlocal account_batch_ready
+            if p["accountName"] == api.account and p["key"] == "accountReady" and p["val"].lower() == "false":
+                account_batch_ready = False
+                if not ib_batches:
+                    for table in ("accounts", "positions"):
+                        snapshots.fail(name, table, snapshots.begin(name, table))
+
+        after(api, "updateAccountValue", observe_account_ready)
+
         def finish_ib(p):
-            if p.get("accountName") != api.account or not ib_batches:
+            if not transport_healthy or p.get("accountName") != api.account or not ib_batches:
                 return
-            api.updateAccountTime("")
+            complete = account_batch_ready and bool(api.accounts)
+            if complete:
+                api.updateAccountTime("")
             for table, (token, rows) in tuple(ib_batches.items()):
-                if rows is not None:
-                    finish(table, token, rows)
-                    if table == "positions":
-                        update(positions_initialized=True)
+                if not complete or rows is None:
+                    snapshots.fail(name, table, token)
+                elif finish(table, token, rows):
+                    update(**{("account" if table == "accounts" else table) + "_initialized": True})
             ib_batches.clear()
 
         after(api, "accountDownloadEnd", finish_ib)
@@ -626,6 +646,7 @@ def instrument(gateway, kind, status, policy, collision_check, position_complete
             code = p.get("errorCode")
             if code in (502, 504, 1100, 1300):
                 transport_healthy = False
+                ib_batches.clear()
                 ib_orders.reset_open_orders()
                 disconnect()
                 update(state="WAITING_MANUAL", error_code=f"IB_{code}")
@@ -634,9 +655,9 @@ def instrument(gateway, kind, status, policy, collision_check, position_complete
                 # Recovery is not proof that prior snapshots are still current.
                 status.connecting(name)
                 update(network=True, authenticated=True)
-                sync_ib()
-                api.client.reqAccountUpdates(False, api.account)
-                api.client.reqAccountUpdates(True, api.account)
+                refresh_account_download()
+                api.client.reqPositions()
+                request_execution_state()
                 if code == 1101:
                     previous_subscriptions = tuple(api.subscribed.values())
                     api.subscribed.clear()
@@ -646,6 +667,17 @@ def instrument(gateway, kind, status, policy, collision_check, position_complete
                 update(market_data_connected=True)
 
         after(api, "error", ib_error)
+
+        def serialize_account_callback(callback):
+            @wraps(callback)
+            def run(*args, **kwargs):
+                with account_lock:
+                    return callback(*args, **kwargs)
+            return run
+
+        for method in ("nextValidId", "connectionClosed", "error", "updateAccountValue",
+                       "updateAccountTime", "updatePortfolio", "accountDownloadEnd"):
+            setattr(api, method, serialize_account_callback(getattr(api, method)))
     elif kind.startswith("binance"):
         add_binance_market_unsubscribe(gateway)
         rest = gateway.rest_api
