@@ -258,7 +258,8 @@ def instrument_ib_orders(gateway, path=None):
                         state.native_clients[key] = api.clientid, api.account
                     if ib_order.orderRef:
                         state.references[ib_order.orderRef] = key
-                native_status = STATUS_IB2VT.get(orderState.status)
+                raw_status = (orderState.completedStatus if completed else None) or orderState.status
+                native_status = STATUS_IB2VT.get(raw_status)
                 if native_status is not None:
                     order.status = native_status
                 if completed:

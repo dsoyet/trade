@@ -62,7 +62,8 @@ def test_durable_conflict_recovery_and_no_resubmit(tmp_path):
     restored = OrderRpc(rpc.runtime, rpc.cfg)
     assert restored.execute_trading_intent(REQUEST, "submit", ORDER, confirmation(ORDER))["state"] == "UNKNOWN"
     gate.records["orders"][accepted["order_key"]] = dict(status="PARTIALLY_FILLED", orderId=123)
-    assert restored.get_trading_operation(REQUEST, SUBJECT)["state"] == "PARTIALLY_FILLED"
+    result = restored.get_trading_operation(REQUEST, SUBJECT)
+    assert result["state"] == "ACCEPTED" and result["broker_state"] == "PARTIALLY_FILLED"
     assert restored.get_trading_operation(REQUEST, "other")["state"] == "UNKNOWN"
     changed = ORDER | {"price": "41400"}
     assert restored.execute_trading_intent(REQUEST, "submit", changed, confirmation(changed))[

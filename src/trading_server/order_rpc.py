@@ -321,7 +321,7 @@ class OrderRpc:
             permission = self.permissions(actor, scopes, expires, order["gateway"], order["account"])
             if not permission["actions"][action]:
                 raise PermissionError("TRADING_ACTION_FORBIDDEN")
-            return self.execute(actor, scopes, expires, action, payload, order, permission, request_id)
+            return self.wire_result(self.execute(actor, scopes, expires, action, payload, order, permission, request_id), action)
         except (ValueError, PermissionError, KeyError, TypeError, InvalidOperation, RuntimeError) as exc:
             return {"ok": False, "state": "REJECTED", "code": self.error_code(exc)}
 
@@ -332,7 +332,16 @@ class OrderRpc:
             row = db.execute("SELECT * FROM intents WHERE id=? AND actor=?", (request_id, actor)).fetchone()
             if row is None:
                 return {"state": "UNKNOWN"}
-            return self.result(db, row, self.runtime.main.gateways[row["gateway"]])
+            return self.wire_result(self.result(db, row, self.runtime.main.gateways[row["gateway"]]), row["action"])
+
+    @staticmethod
+    def wire_result(result, action):
+        state = result["state"]
+        if state in {"PARTIALLY_FILLED", "FILLED", "CANCELLED"}:
+            if action == "cancel" and state != "CANCELLED":
+                return result | {"state": "REJECTED", "broker_state": state, "code": "ORDER_FILLED_BEFORE_CANCEL"}
+            return result | {"state": "ACCEPTED", "broker_state": state}
+        return result
 
     def execute(self, actor, scopes, expires, action, payload, order, permission, request_id):
         digest = request_id

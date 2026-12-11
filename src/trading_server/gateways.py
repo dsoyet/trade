@@ -541,12 +541,12 @@ def instrument(gateway, kind, status, policy, collision_check, position_complete
             filt = ExecutionFilter()
             filt.acctCode = api.account
             api.client.reqExecutions(exec_request_id, filt)
+            api.client.reqCompletedOrders(False)
 
         def sync_ib():
             begin_ib()
             api.client.reqPositions()
             request_execution_state()
-            api.client.reqCompletedOrders(False)
 
         def authenticated(p):
             nonlocal initialized, transport_healthy
