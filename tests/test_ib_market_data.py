@@ -106,6 +106,15 @@ def test_ib_external_open_orders_are_visible_but_never_cancelable(tmp_path, monk
     assert not ib_orders.active(order)
     assert not ib_orders.cancelable(order)
     assert ib_orders.execution_view("orders")[0].orderid == order.orderid
+    native.clientId = 21
+    native.permId = 849
+    api.status = True
+    api.openOrder(1000, contract, native, OrderState())
+    own_order = observed.call_args.args[0]
+    assert ib_orders.cancelable(own_order)
+    gateway.cancel_order = Mock()
+    ib_orders.cancel(own_order)
+    assert gateway.cancel_order.call_args.args[0].orderid == "1000"
 
 
 def test_ib_dynamic_contract_and_native_gtc_quantity(tmp_path, monkeypatch):
