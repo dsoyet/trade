@@ -103,7 +103,7 @@ class OrderRpc:
         return {
             "ok": True, "actions": actions, "gateway": gateway, "account": account,
             "global_trading_enabled": run.policy.allow_trading, "gateway_trading_enabled": enabled,
-            "new_orders_stopped": halted, "operator_approval_required": True,
+            "new_orders_stopped": halted, "explicit_confirmation_required": True,
 
         }
 
