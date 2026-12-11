@@ -15,6 +15,7 @@ from threading import Thread
 from time import time
 
 from .time_semantics import rpc_record
+from .trading_accounts import trading_account
 
 SCOPES = {action: "trading:" + action for action in ("preview", "submit", "cancel")}
 FINAL = {"REJECTED", "CANCELLED", "FILLED"}
@@ -81,30 +82,35 @@ class OrderRpc:
             raise PermissionError("INSUFFICIENT_SCOPE")
 
     def venue(self, gateway, account):
-        candidate = self.cfg.get("venues", {}).get(gateway)
-        if candidate is None or candidate["account"] != account:
+        gate = self.runtime.main.gateways.get(gateway)
+        if gate is None:
             raise PermissionError("GATEWAY_OR_ACCOUNT_FORBIDDEN")
-        if self.runtime.entry(gateway)["kind"] not in {"binance_portfolio", "ib"}:
+        kind = self.runtime.entry(gateway)["kind"]
+        if kind not in {"binance_portfolio", "binance_spot", "ib"}:
             raise PermissionError("GATEWAY_UNSUPPORTED")
-        return candidate
+        row = self.runtime.status.snapshot().get(gateway, {})
+        if not row.get("authenticated") or account != trading_account(gate, kind):
+            raise PermissionError("GATEWAY_OR_ACCOUNT_FORBIDDEN")
+        return gate
 
     def permissions(self, actor, scopes, expires, gateway, account):
         self.scope(actor, scopes, expires, "permissions")
-        venue = self.venue(gateway, account)
+        gate = self.venue(gateway, account)
         run = self.runtime
-        enabled = getattr(run, "gateway_policies", {}).get(gateway, run.policy).allow_trading and run.entry(
-            gateway
-        ).get("enable_trading", False)
-        halted = self.cfg.get("stop_new_orders", True) or Path(self.cfg["stop_file"]).exists()
-        revoked = Path(self.cfg["revoke_file"]).exists()
-        actions = {op: SCOPES[op] in scopes and op in venue["actions"] for op in SCOPES}
-        actions["submit"] &= enabled and not (halted or revoked)
-        actions["cancel"] &= enabled and not revoked
+        enabled = run.policy.allow_trading
+        halted = Path(self.cfg["stop_file"]).exists()
+        row = run.status.snapshot()[gateway]
+        ready = row["state"] == "READY" and row["account_initialized"]
+        ready = ready and row.get("trading_ready", True)
+        if hasattr(gate, "spot_orders"):
+            ready = ready and gate.spot_orders.can_trade
+        actions = {op: SCOPES[op] in scopes for op in SCOPES}
+        actions["submit"] &= enabled and not halted
+        actions["cancel"] &= enabled and not halted
         return {
             "ok": True, "actions": actions, "gateway": gateway, "account": account,
-            "global_trading_enabled": run.policy.allow_trading, "gateway_trading_enabled": enabled,
-            "new_orders_stopped": halted, "explicit_confirmation_required": True,
-
+            "global_trading_enabled": enabled, "trading_ready": ready,
+            "trading_stopped": halted, "explicit_confirmation_required": True,
         }
 
     def normalize(self, payload, cancel=False):
@@ -123,10 +129,10 @@ class OrderRpc:
             kind = self.runtime.entry(payload["gateway"])["kind"]
         except (KeyError, StopIteration):
             raise PermissionError("GATEWAY_OR_ACCOUNT_FORBIDDEN") from None
-        offsets = {"NONE"} if kind == "ib" else {"OPEN", "CLOSE"}
+        offsets = {"NONE"} if kind in {"ib", "binance_spot"} else {"OPEN", "CLOSE"}
         if payload["direction"] not in {"LONG", "SHORT"} or payload["offset"] not in offsets:
             raise ValueError("UNSUPPORTED_DIRECTION_OR_OFFSET")
-        time_in_force = {"qmt": {"DAY"}, "ib": {"DAY", "GTC"}}.get(kind, {"GTC", "GTX"})
+        time_in_force = {"binance_spot": {"GTC"}, "ib": {"DAY", "GTC"}}.get(kind, {"GTC", "GTX"})
         if (payload["order_type"] != "LIMIT" or
                 payload["time_in_force"] not in time_in_force):
             raise ValueError("UNSUPPORTED_ORDER_TYPE_OR_TIME_IN_FORCE")
@@ -134,7 +140,7 @@ class OrderRpc:
             raise ValueError("BOOLEAN_REQUIRED")
         if payload["post_only"] != (payload["time_in_force"] == "GTX"):
             raise ValueError("POST_ONLY_REQUIRES_GTX")
-        if kind in {"qmt", "ib"} and (payload["reduce_only"] or payload["post_only"]):
+        if kind in {"binance_spot", "ib"} and (payload["reduce_only"] or payload["post_only"]):
             raise ValueError(f"{kind.upper()}_ORDER_FLAGS_UNSUPPORTED")
         if kind == "binance_portfolio" and payload["reduce_only"] != (payload["offset"] == "CLOSE"):
             raise ValueError("CLOSE_REQUIRES_REDUCE_ONLY")
@@ -152,6 +158,19 @@ class OrderRpc:
         if row["state"] != "READY" or not row["account_initialized"]:
             raise PermissionError("GATEWAY_OR_ACCOUNT_NOT_READY")
         native_symbol, exchange = order["vt_symbol"].rsplit(".", 1)
+        if kind == "binance_spot":
+            if not row["orders_initialized"] or not row["user_stream_connected"]:
+                raise PermissionError("SPOT_EXECUTION_STATE_NOT_READY")
+            price, volume = (decimal(order[key]) for key in ("price", "volume"))
+            req = OrderRequest(native_symbol, Exchange(exchange), Direction[order["direction"]],
+                               OrderType.LIMIT, volume, price, Offset.NONE)
+            params, rules = gate.spot_orders.prepare(req, order["time_in_force"])
+            return gate, params, {
+                "contract": {"vt_symbol": req.vt_symbol, "base_asset": rules["baseAsset"]},
+                "notional": format(price * volume, "f"), "notional_asset": rules["quoteAsset"],
+                "checks": {"permission": True, "contract_rules": True, "fresh_account": True},
+                "unconfirmed": ["broker_acceptance", "fee", "dynamic_price_bands"],
+            }
         if kind == "ib":
             if not row["orders_initialized"] or not row["trades_initialized"]:
                 raise PermissionError("IB_EXECUTIONS_NOT_INITIALIZED")
@@ -219,9 +238,12 @@ class OrderRpc:
         evidence = json.loads(row["evidence"])
         key = evidence.get("order_key")
         status = row["status"]
-        adapter = getattr(gate, "ib_orders", gate)
+        adapter = getattr(gate, "ib_orders", getattr(gate, "spot_orders", gate))
         if key and status not in FINAL and hasattr(adapter, "reconcile_intent"):
-            update = adapter.reconcile_intent(key, row["action"])
+            if hasattr(gate, "spot_orders"):
+                update = adapter.reconcile_intent(key, row["action"], evidence.get("vt_orderid"))
+            else:
+                update = adapter.reconcile_intent(key, row["action"])
             if update is not None:
                 status, vt_orderid = update
                 evidence.update(vt_orderid=vt_orderid)
@@ -250,7 +272,8 @@ class OrderRpc:
 
     def get_trading_protocol(self):
         return {"version": 1, "durable_request_ids": True, "oauth_confirmation": True,
-                "gateways": sorted(self.cfg["venues"])}
+                "gateways": sorted(name for name in self.runtime.main.gateways
+                                   if self.runtime.entry(name)["kind"] in {"binance_spot", "binance_portfolio", "ib"})}
 
     def get_trading_permissions(self, gateway, account, actor, scopes):
         try:
@@ -281,6 +304,10 @@ class OrderRpc:
             raise ValueError("ACTIVE_ORDER_NOT_FOUND")
         if hasattr(gate, "ib_orders") and not gate.ib_orders.cancelable(native):
             raise PermissionError("IB_ORDER_NOT_OWNED_BY_CLIENT")
+        if hasattr(gate, "spot_orders"):
+            if not gate.spot_orders.can_trade or not row["user_stream_connected"]:
+                raise PermissionError("SPOT_EXECUTION_STATE_NOT_READY")
+            gate.spot_orders.cancel_key(native)
         return gate, native
 
     def preview_trading_intent(self, action, payload, actor):
@@ -347,6 +374,7 @@ class OrderRpc:
         digest = request_id
         gate = self.runtime.main.gateways[order["gateway"]]
         ib = hasattr(gate, "ib_orders")
+        spot = hasattr(gate, "spot_orders")
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             existing = db.execute("SELECT * FROM intents WHERE id=?", (digest,)).fetchone()
@@ -361,8 +389,11 @@ class OrderRpc:
                 key = venue_id if ib else params["symbol"] + ":" + venue_id
             else:
                 gate, native = self.cancel_target(order)
-                key, checks = native.orderid, {"owned_gateway_account": True, "active_order": True}
-            evidence = {"order_key": key, "vt_orderid": (None if ib and action == "submit" else order["gateway"] + "." + key),
+                key = gate.spot_orders.cancel_key(native) if spot else native.orderid
+                checks = {"owned_gateway_account": True, "active_order": True}
+            native_id = (order["vt_orderid"] if action == "cancel" else
+                         None if ib or spot else order["gateway"] + "." + key)
+            evidence = {"order_key": key, "vt_orderid": native_id,
                         "gateway_received": False, "checks": checks.get("checks", checks)}
             db.execute("INSERT INTO intents VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                        (digest, action, actor, order["gateway"], order["account"], order["client_order_id"],
@@ -373,9 +404,11 @@ class OrderRpc:
             if not self.permissions(actor, scopes, expires, order["gateway"], order["account"])["actions"][action]:
                 raise PermissionError("TRADING_ACTION_FORBIDDEN")
             if action == "submit":
-                (gate.ib_orders if ib else gate).place_prepared_order(params, venue_id)
+                getattr(gate, "ib_orders", getattr(gate, "spot_orders", gate)).place_prepared_order(params, venue_id)
             elif ib:
                 gate.ib_orders.cancel(native)
+            elif spot:
+                gate.spot_orders.cancel(key)
             else:
                 gate.cancel_order(native.create_cancel_request())
             evidence["gateway_received"] = True

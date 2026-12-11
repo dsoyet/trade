@@ -176,9 +176,6 @@ def armed_gateway(gateway):
     gateway.trading_enabled = True
     gateway.stream_connected = True
     gateway.hedged = True
-    gateway.allowed_symbols = ["QQQUSDT"]
-    gateway.max_quantity = 0.01
-    gateway.max_notional = 10
     gateway.on_contract(
         ContractData(
             symbol="QQQUSDT_SWAP_BINANCE",
@@ -284,16 +281,17 @@ def test_hedge_order_cancel_wire_and_durable_intent(gateway, tmp_path):
     assert close.params["side"] == "SELL" and close.params["positionSide"] == "LONG"
 
 
-def test_quantity_price_caps_mode_and_account_mutations(gateway):
+def test_native_price_and_quantity_rules_and_account_mutations(gateway):
     gateway = armed_gateway(gateway)
     for kwargs in [
         dict(volume=0.005),
-        dict(volume=0.02),
+        dict(volume=20001),
         dict(price=660.001),
-        dict(price=1200),
+        dict(price=20001),
     ]:
         with pytest.raises((ValueError, PermissionError)):
             gateway.send_order(request_for(**kwargs))
+    assert gateway.prepare_order(request_for(volume=0.02, price=1200))["quantity"] == "0.02"
     for method, path in [
         ("POST", "/papi/v1/um/leverage"),
         ("POST", "/papi/v1/um/positionSide/dual"),
@@ -395,7 +393,7 @@ def test_recovery_replays_native_records_and_pages_trades(gateway):
         symbol="QQQUSDT",
         clientOrderId="recovered",
         orderId=55,
-        status="CANCELED",
+        status="NEW",
         side="BUY",
         positionSide="LONG",
         type="LIMIT",
@@ -410,6 +408,7 @@ def test_recovery_replays_native_records_and_pages_trades(gateway):
     gateway.on_order = orders.append
     gateway.recover()
     assert orders[0].orderid == "QQQUSDT:recovered"
+    assert not gateway.uncertain
     requests = list(gateway.rest_api.queue.queue)
     assert all(r.method == "GET" for r in requests)
     assert any(r.path == "/papi/v1/um/userTrades" for r in requests)

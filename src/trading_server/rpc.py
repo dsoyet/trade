@@ -183,17 +183,26 @@ class CentralRpcEngine(RpcEngine):
             return {"order_types": ["LIMIT"], "time_in_force": ["DAY", "GTC"],
                     "order_preview": True, "external_open_orders": "poll",
                     "external_cancel": False, "quantity_unit": "shares",
-                    "trading_enabled": runtime.gateway_policies[gateway_name].allow_trading
-                    and runtime.entry(gateway_name).get("enable_trading", False),
+                    "trading_enabled": runtime.policy.allow_trading,
                     "trading_ready": row["state"] == "READY" and row["orders_initialized"]
                     and row["trades_initialized"]}
+        if row["kind"] in {"binance_spot", "binance_portfolio", "ctp"}:
+            gate = runtime.main.gateways.get(gateway_name)
+            ready = row["state"] == "READY" and row["account_initialized"]
+            if row["kind"] == "binance_spot":
+                ready = ready and bool(gate and gate.spot_orders.can_trade) and row["orders_initialized"]
+            return {"order_types": ["LIMIT"], "order_preview": True, "cancel_preview": True,
+                    "time_in_force": {"binance_spot": ["GTC"], "binance_portfolio": ["GTC", "GTX"],
+                                      "ctp": ["DAY"]}[row["kind"]],
+                    "trading_account": row.get("trading_account"),
+                    "trading_enabled": runtime.policy.allow_trading,
+                    "trading_ready": ready and row.get("trading_ready", True)}
         if row["kind"] != "qmt":
             return {}
         return {"asset_classes": ["stock", "ETF"], "order_types": ["LIMIT"],
                 "time_in_force": ["DAY"], "post_only": False, "reduce_only": False,
                 "order_preview": True, "cancel_preview": True,
-                "trading_enabled": runtime.gateway_policies[gateway_name].allow_trading
-                and runtime.entry(gateway_name).get("enable_trading", False),
+                "trading_enabled": runtime.policy.allow_trading,
                 "trading_ready": row.get("trading_ready", False),
                 **{f"native_{kind}_events": "observed" if kind in getattr(
                     runtime.main.gateways.get(gateway_name), "native_events", ()

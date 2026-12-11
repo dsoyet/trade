@@ -655,7 +655,13 @@ def instrument(gateway, kind, status, policy, collision_check, position_complete
                 recovery_scope="tracked_um_orders_and_symbol_trade_cursors",
             )
         if kind == "binance_spot":
+            from .spot_orders import SpotOrders
+
             fix_spot_stream_endpoint(gateway.md_api)
+            gateway.spot_orders = SpotOrders(gateway)
+            after(rest, "on_query_contract", lambda p: gateway.spot_orders.contracts(p["data"]))
+            after(rest, "on_query_account", lambda p: gateway.spot_orders.account(p["data"]))
+            after(rest, "on_query_order", lambda p: gateway.spot_orders.open_orders(p["data"]))
         for method, flag in [
             ("on_query_account", "account_initialized"),
             ("on_query_order", "orders_initialized"),

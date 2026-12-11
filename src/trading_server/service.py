@@ -44,11 +44,6 @@ class Runtime:
         self.income_ledgers = {}
         self.order_rpc = None
         self.policy = Policy(cfg.get("allow_trading", False))
-        allowed = cfg.get("trading_gateways")
-        self.gateway_policies = {
-            entry["name"]: self.policy if allowed is None or entry["name"] in allowed else Policy(False)
-            for entry in cfg["gateways"]
-        }
         try:
             prepare(self.root)
             from vnpy.trader.setting import SETTINGS
@@ -137,7 +132,7 @@ class Runtime:
                 native = getattr(self.main, method)
 
                 def routed(req, gateway_name, native=native, method=method):
-                    self.gateway_policies[gateway_name].trading()
+                    self.policy.trading()
                     contract = self.main.get_contract(req.vt_symbol)
                     gateway = self.main.gateways[gateway_name]
                     if self.entry(gateway_name)["kind"] == "qmt":
@@ -163,7 +158,7 @@ class Runtime:
                     gateway,
                     entry["kind"],
                     self.status,
-                    self.gateway_policies[entry["name"]],
+                    self.policy,
                     self.check_contract,
                     self.position_complete,
                     snapshots=self.snapshots,
@@ -368,18 +363,9 @@ class Runtime:
             self.policy.remember(setting)
             if entry["kind"] == "binance_portfolio":
                 setting = dict(setting)
-                setting["Enable Portfolio Trading"] = (
-                    self.gateway_policies[name].allow_trading and entry.get("enable_trading", False)
-                )
-                for field in (
-                    "Trading Symbols",
-                    "Max Order Quantity",
-                    "Max Order Notional",
-                ):
-                    if field in entry:
-                        setting[field] = entry[field]
+                setting["Enable Portfolio Trading"] = self.policy.allow_trading
             if entry["kind"] == "qmt":
-                setting["enable_trading"] = self.gateway_policies[name].allow_trading and entry.get("enable_trading", False)
+                setting["enable_trading"] = self.policy.allow_trading
             self.main.gateways[name].source_account = (
                 setting.get("用户名")
                 if entry["kind"] == "ctp"
@@ -444,8 +430,13 @@ class Runtime:
             )
 
     def snapshot(self):
+        from .trading_accounts import TRADEABLE_KINDS, trading_account
+
         rows = self.status.snapshot()
         for name, row in rows.items():
+            gate = self.main.gateways.get(name)
+            if gate is not None and row["kind"] in TRADEABLE_KINDS and row["authenticated"]:
+                row["trading_account"] = trading_account(gate, row["kind"])
             if row["kind"] == "binance_portfolio" and name in self.main.gateways:
                 gateway = self.main.gateways[name]
                 history, synced = gateway.trade_history_status()

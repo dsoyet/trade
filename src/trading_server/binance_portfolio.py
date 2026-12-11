@@ -214,6 +214,7 @@ class PortfolioRestApi(RestApi):
         # Resolve absent orders individually, never infer canceled from absence.
         for key, row in list(self.gateway.records["orders"].items()):
             if key not in active and row.get("status") not in TERMINAL:
+                self.gateway.mark_uncertain({"key": key}, "ORDER_MISSING_FROM_OPEN_SNAPSHOT")
                 self.query_one(row["symbol"], row["clientOrderId"])
 
     def query_trades(self, symbol, from_id=None, *, continuation=False):
@@ -497,9 +498,6 @@ class BinancePortfolioGateway(BinanceLinearGateway):
         self.emitted_trades = set()
         self.emitted_trade_counts = Counter()
         self.uncertain = set()
-        self.allowed_symbols = None
-        self.max_quantity = None
-        self.max_notional = None
 
     def require_trading(self):
         if not self.trading_enabled:
@@ -519,9 +517,6 @@ class BinancePortfolioGateway(BinanceLinearGateway):
             raise ValueError("PORTFOLIO_REAL_ENDPOINT_ONLY")
         self.closing = False
         self.trading_enabled = setting.get("Enable Portfolio Trading", False) is True
-        self.allowed_symbols = setting.get("Trading Symbols")
-        self.max_quantity = setting.get("Max Order Quantity")
-        self.max_notional = setting.get("Max Order Notional")
         from vnpy.trader import utility
 
         self.journal = utility.TEMP_DIR / ("portfolio-" + self.gateway_name + ".json")
@@ -531,6 +526,8 @@ class BinancePortfolioGateway(BinanceLinearGateway):
             if restored.get("identity") != identity:
                 raise ValueError("PORTFOLIO_JOURNAL_ACCOUNT_MISMATCH")
             self.records = restored
+            self.uncertain.update(self.order_key(row) for row in self.records["orders"].values()
+                                  if row.get("status") == "PENDING")
         else:
             self.records["identity"] = identity
         self.rest_api.connect(
@@ -554,9 +551,6 @@ class BinancePortfolioGateway(BinanceLinearGateway):
         self.rest_api.keep_user_stream()
         if self.symbol_contract_map and time.monotonic() - self.last_poll >= 15:
             self.last_poll = time.monotonic()
-            self.query_account()
-            self.query_position()
-            self.rest_api.query_order()
             self.rest_api.query_mode()
             if not self.user_api.active:
                 self.rest_api.start_user_stream()
@@ -569,9 +563,6 @@ class BinancePortfolioGateway(BinanceLinearGateway):
             orders = list(self.records["orders"].values())
             trades = list(self.records["trades"].values())
         for row in orders:
-            if row.get("status") not in TERMINAL:
-                self.uncertain.add(self.order_key(row))
-                self.rest_api.query_one(row["symbol"], row["clientOrderId"])
             self.emit_order(row, "local_recovery")
         for row in trades:
             self.accept_trade(row, "local_recovery")
@@ -791,8 +782,6 @@ class BinancePortfolioGateway(BinanceLinearGateway):
         if not contract or req.exchange != Exchange.GLOBAL:
             raise ValueError("INVALID_CONTRACT")
         symbol = contract.name
-        if self.allowed_symbols and symbol not in self.allowed_symbols:
-            raise PermissionError("SYMBOL_NOT_AUTHORIZED")
         if req.direction not in {Direction.LONG, Direction.SHORT}:
             raise ValueError("INVALID_DIRECTION")
         if req.type not in {
@@ -817,8 +806,6 @@ class BinancePortfolioGateway(BinanceLinearGateway):
             or quantity % Decimal(lot["stepSize"])
         ):
             raise ValueError("INVALID_QUANTITY_STEP_OR_RANGE")
-        if self.max_quantity is not None and quantity > Decimal(str(self.max_quantity)):
-            raise PermissionError("QUANTITY_CAP")
         side = "BUY" if req.direction == Direction.LONG else "SELL"
         position_side = "BOTH"
         if self.hedged:
@@ -857,15 +844,6 @@ class BinancePortfolioGateway(BinanceLinearGateway):
                 if req.type != OrderType.LIMIT:
                     raise ValueError("POST_ONLY_LIMIT_REQUIRED")
                 params["timeInForce"] = "GTX"
-        else:
-            if self.max_notional is not None:
-                raise ValueError("NOTIONAL_CAPPED_TEST_REQUIRES_LIMIT")
-            price = None
-        if price is not None:
-            if self.max_notional is not None and price * quantity > Decimal(
-                str(self.max_notional)
-            ):
-                raise PermissionError("NOTIONAL_CAP")
             minimum = Decimal(filters.get("MIN_NOTIONAL", {}).get("notional", "0"))
             if price * quantity < minimum and req.offset != Offset.CLOSE:
                 raise ValueError("BELOW_MIN_NOTIONAL")

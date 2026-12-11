@@ -303,38 +303,32 @@ try {
     $tradingPolicy = $null
     if ($plan.qmt_trading_policy) {
         $tradingPolicy = Get-Content -LiteralPath $plan.qmt_trading_policy -Raw | ConvertFrom-Json
-        $binding = Get-Content -LiteralPath $plan.qmt_launch_config -Raw | ConvertFrom-Json
-        $venues = @($tradingPolicy.accounts.PSObject.Properties.Name)
         $transactionCredential = $tradingPolicy.transaction_key_file
-        if ($venues.Count -ne 1 -or $venues[0] -cne 'QMT_JUNZHI_LIVE' -or
-            [string]$tradingPolicy.accounts.QMT_JUNZHI_LIVE.account -cne [string]$binding.identity.account_id -or
-            !$tradingPolicy.accounts.QMT_JUNZHI_LIVE.actors -or
+        if (!$tradingPolicy.trading_subject -or !$tradingPolicy.stop_file -or
             !$transactionCredential -or !(Test-Path -LiteralPath $transactionCredential -PathType Leaf)) {
-            throw 'QMT transaction policy does not match the bound venue, account, actors and service credential'
+            throw 'Trading policy requires one OAuth subject, a stop file path and the existing service credential'
         }
     }
     $old = if (Test-Path -LiteralPath $current) { Get-Content -LiteralPath $current -Raw | ConvertFrom-Json }
     if (Get-Service $service -ErrorAction SilentlyContinue) { Stop-Service $service }
     try {
         $cfg = [ordered]@{
-            mode='headless'; runtime=$data; allow_connections=$true; allow_trading=$false
+            mode='headless'; runtime=$data; allow_connections=$true; allow_trading=[bool]$tradingPolicy
             trusted_network=($plan.listen -ne '127.0.0.1')
             logging=@{level='INFO';console=$false;directory=$logs}
             rpc=@{ rep="tcp://$($plan.listen):4101"; pub="tcp://$($plan.listen):4102" }
-            gateways=@(@{name='CTP_LIVE';kind='ctp';enabled=$true;auto_connect=$true;enable_trading=$false;setting_file=$encrypted;setting_sops=$true})
+            gateways=@(@{name='CTP_LIVE';kind='ctp';enabled=$true;auto_connect=$true;setting_file=$encrypted;setting_sops=$true})
         }
         if ($plan.qmt_launch_config) {
             $qmtFile = Join-Path $configDir 'qmt-junzhi.json'
             Write-JsonFile $qmtFile @{
                 launch_config=$plan.qmt_launch_config
             }
-            $cfg.gateways += @{name='QMT_JUNZHI_LIVE';kind='qmt';enabled=$true;auto_connect=$true;enable_trading=[bool]$tradingPolicy;setting_file=$qmtFile}
-            if ($tradingPolicy) {
-                $cfg.allow_trading = $true
-                $cfg.trading_gateways = @('QMT_JUNZHI_LIVE')
-                $cfg.transactional_rpc = $tradingPolicy
-                Set-PrivateAcl $transactionCredential 'Read'
-            }
+            $cfg.gateways += @{name='QMT_JUNZHI_LIVE';kind='qmt';enabled=$true;auto_connect=$true;setting_file=$qmtFile}
+        }
+        if ($tradingPolicy) {
+            $cfg.transactional_rpc = $tradingPolicy
+            Set-PrivateAcl $transactionCredential 'Read'
         }
         Write-JsonFile $config $cfg
         Write-ServiceXml $Revision
