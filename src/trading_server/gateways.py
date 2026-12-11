@@ -527,21 +527,22 @@ def instrument(gateway, kind, status, policy, collision_check, position_complete
         exec_request_id = None
         account_lock = RLock()
 
-        def begin_ib():
+        def begin_ib(*, keep_confirmed=False):
             nonlocal next_account_refresh, account_batch_ready
             next_account_refresh = time.monotonic() + 120
             account_batch_ready = True
             api.accounts.clear()
             ib_batches.clear()
             ib_batches.update({
-                table: (snapshots.begin(name, table), {}) for table in ("accounts", "positions")
+                table: (None if keep_confirmed else snapshots.begin(name, table), {})
+                for table in ("accounts", "positions")
             })
 
-        def refresh_account_download():
+        def refresh_account_download(*, keep_confirmed=False):
             # IB only streams changed values after the initial full download.
             with account_lock:
                 api.client.reqAccountUpdates(False, api.account)
-                begin_ib()
+                begin_ib(keep_confirmed=keep_confirmed)
                 api.client.reqAccountUpdates(True, api.account)
 
         def request_execution_state():
@@ -585,7 +586,7 @@ def instrument(gateway, kind, status, policy, collision_check, position_complete
                 return
             now = time.monotonic()
             if now >= next_account_refresh:
-                refresh_account_download()
+                refresh_account_download(keep_confirmed=True)
             if now >= next_refresh:
                 request_execution_state()
 
@@ -604,9 +605,13 @@ def instrument(gateway, kind, status, policy, collision_check, position_complete
             nonlocal account_batch_ready
             if p["accountName"] == api.account and p["key"] == "accountReady" and p["val"].lower() == "false":
                 account_batch_ready = False
-                if not ib_batches:
-                    for table in ("accounts", "positions"):
-                        snapshots.fail(name, table, snapshots.begin(name, table))
+                for table in ("accounts", "positions"):
+                    batch = ib_batches.get(table)
+                    if batch is None or batch[0] is None:
+                        token = snapshots.begin(name, table)
+                        snapshots.fail(name, table, token)
+                        if batch is not None:
+                            ib_batches[table] = (token, None)
 
         after(api, "updateAccountValue", observe_account_ready)
 
@@ -617,6 +622,9 @@ def instrument(gateway, kind, status, policy, collision_check, position_complete
             if complete:
                 api.updateAccountTime("")
             for table, (token, rows) in tuple(ib_batches.items()):
+                # Keep the previous confirmed view readable while a periodic download is in flight.
+                if token is None:
+                    token = snapshots.begin(name, table)
                 if not complete or rows is None:
                     snapshots.fail(name, table, token)
                 elif finish(table, token, rows):
@@ -634,7 +642,8 @@ def instrument(gateway, kind, status, policy, collision_check, position_complete
             exchange = contract.exchange or contract.primaryExchange
             if exchange and exchange not in EXCHANGE_IB2VT:
                 position_batch = ib_batches.get("positions")
-                token = position_batch[0] if position_batch else snapshots.begin(name, "positions")
+                token = position_batch[0] if position_batch else None
+                token = token or snapshots.begin(name, "positions")
                 snapshots.fail(name, "positions", token)
                 if position_batch:
                     ib_batches["positions"] = (token, None)

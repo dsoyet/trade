@@ -233,6 +233,7 @@ def test_ib_refresh_confirms_unchanged_account_only_after_a_complete_download(tm
         assert subscribe.call_args_list == [call(False, api.account), call(True, api.account)]
         api.updateAccountValue("NetLiquidation", "100", "USD", api.account)
         api.accountDownloadEnd("OTHER")
+        assert account_view()["state"] == "live"
         assert account_view()["confirmed_at"] == first["confirmed_at"]
         api.accountDownloadEnd(api.account)
         renewed = account_view()
