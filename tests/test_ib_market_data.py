@@ -71,8 +71,24 @@ def test_ib_recovery_restarts_every_native_snapshot(tmp_path, monkeypatch):
     row = status.snapshot()["IB"]
     assert row["state"] == "READY"
     assert row["orders_initialized"] and row["trades_initialized"]
+    assert row["trading_events_connected"] and not row["user_stream_applicable"]
+    assert row["error_code"] is None
+    generation = row["generation"]
+    api.error(-1, 0, 1102, "duplicate recovery notice")
+    assert status.snapshot()["IB"]["generation"] == generation
     api.nextValidId(200)
     assert api.client.reqAllOpenOrders.call_count == 2
+    api.error(-1, 0, 502, "test failed socket connection")
+    assert status.snapshot()["IB"]["error_code"] == "IB_502"
+    assert not status.snapshot()["IB"]["trading_events_connected"]
+    api.nextValidId(201)
+    api.updateAccountValue("NetLiquidation", "100", "USD", api.account)
+    api.accountDownloadEnd(api.account)
+    assert status.snapshot()["IB"]["state"] == "AUTHENTICATED_INITIALIZING"
+    for callback in (api.openOrderEnd, lambda: api.execDetailsEnd(api.reqid)):
+        callback()
+    assert status.snapshot()["IB"]["state"] == "READY"
+    assert status.snapshot()["IB"]["error_code"] is None
 
 
 def test_ib_external_open_orders_are_visible_but_never_cancelable(tmp_path, monkeypatch):

@@ -2,7 +2,7 @@
 
 ## 时间规范
 
-`TickData.datetime` 是行情事件时刻。`TickData.localtime` 是 Gateway 产生 Tick 时的本机时钟读数。`market_state.received_at` 由 Trading Server 的事件处理器记录，`requested_at` 和 `queried_at` 分别是订阅和查询时刻。`last_tick` 是 Gateway 最近发出 Tick 的时刻。各自记录的位置不同，允许存在网络和事件队列延迟。
+`TickData.datetime` 是行情事件时刻。`TickData.localtime` 是 Gateway 产生 Tick 时的本机时钟读数。`market_state.received_at` 记录 Trading Server 收到报价的时间，`requested_at` 和 `queried_at` 分别是订阅和查询时刻。`last_tick` 是 Gateway 最近发出 Tick 的时刻。各自记录的位置不同，允许存在网络和事件队列延迟。
 
 保留 vn.py Gateway 和 OMS 中的原生对象。RPC 查询和事件发布使用副本，把明确来源的时间转换为 UTC。Binance 现货及 USD-M 使用进程的 IANA 时区解释刚生成的本机时间，遇到夏令时回拨歧义时以同时记录的 UTC 时刻消歧。来源不明或无法消歧的时间返回空值，例如从 IB `orderRef` 恢复的无时区委托时间。Windows 可以使用本机时区，Linux 推荐 UTC，应用也支持使用其他系统时区。
 
@@ -95,3 +95,7 @@ Portfolio 成交首次覆盖跟踪合约的近 24 小时，后续按持久化游
 - 真实账户的 BTCUSDT 永续近 24 小时对账返回 0 条，状态为 `synchronized_empty`，汇总 `initialized=true`。真实环境验证使用 REST；已有成交回放、重复推送去重、分页补查、失败和持久化游标恢复由模拟测试覆盖。
 - 本地 50 项测试通过，Ruff 通过。IB、CTP 和 Binance Spot 没有使用实盘连接验证新增行为。
 - 隔离实例禁用交易与私有 WebSocket，验证后已停止。OVH 正式实例未替换，未发生真实报单、改单或撤单。
+
+## Binance 合约冷订阅
+
+双边盘口可以作为冷订阅的第一笔可用报价。market_state.quote_source 标明本次新鲜度证据来自盘口或 ticker。盘口时间采用交易所事件时间，最新成交价由 ticker 单独提供，两者可以不同步。标记价格和 K 线更新不会刷新报价新鲜度。received_at 是本地接收时刻，过期判断同时考虑交易所事件时间和单调时钟。释放后重新订阅或连接恢复需要新的报价证据。

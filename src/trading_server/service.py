@@ -109,10 +109,11 @@ class Runtime:
                     not contract or contract.gateway_name != gateway_name
                 ):
                     raise ValueError("CONTRACT_GATEWAY_MISMATCH_OR_NOT_INITIALIZED")
+                requested = (datetime.now(timezone.utc), monotonic())
                 result = native_subscribe(req, gateway_name)
                 with self.mutex:
                     self.market_subscriptions.setdefault(
-                        (gateway_name, req.vt_symbol), datetime.now(timezone.utc)
+                        (gateway_name, req.vt_symbol), requested
                     )
                 return result
 
@@ -232,25 +233,34 @@ class Runtime:
 
     def record_market_tick(self, event):
         tick = event.data
+        if not getattr(tick, "_market_quote_update", True):
+            return
         key = tick.gateway_name, tick.vt_symbol
+        observed = getattr(tick, "_market_observed", None) or (datetime.now(timezone.utc), monotonic())
+        generation, _ = self.status.snapshot_evidence(tick.gateway_name)
         with self.mutex:
-            if key in self.market_subscriptions:
-                self.market_receipts[key] = (datetime.now(timezone.utc), monotonic())
+            requested = self.market_subscriptions.get(key)
+            previous = self.market_receipts.get(key)
+            if requested and observed[1] >= requested[1] and (not previous or observed[1] >= previous[1]):
+                self.market_receipts[key] = (*observed, tick, generation)
 
     def market_data_state(self, gateway_name, vt_symbol, stale_after_seconds):
-        row = self.status.snapshot()[gateway_name]
+        generation, row = self.status.snapshot_evidence(gateway_name)
         with self.mutex:
             key = (gateway_name, vt_symbol)
             subscribed = self.market_subscriptions.get(key)
             received = self.market_receipts.get(key)
-        tick = self.main.get_tick(vt_symbol)
+        if received and received[3] != generation:
+            received = None
+        tick = received[2] if received else self.main.get_tick(vt_symbol)
         if tick is not None and tick.gateway_name != gateway_name:
             tick = None
             received = None
         age = max(0.0, monotonic() - received[1]) if received else None
-        if (row["kind"] == "qmt" and tick is not None and tick.datetime is not None
+        if (row["kind"] in {"qmt", "binance_portfolio", "binance_linear"}
+                and tick is not None and tick.datetime is not None
                 and tick.datetime.utcoffset() is not None and age is not None):
-            # QMT can send a cached exchange tick immediately after a new subscription.
+            # A recently received quote can still carry an old exchange event time.
             age = max(age, (datetime.now(timezone.utc) - tick.datetime).total_seconds())
         gateway = self.main.gateways.get(gateway_name)
         can_release = callable(getattr(gateway, "unsubscribe", None))
@@ -265,8 +275,9 @@ class Runtime:
             "connection": row["state"],
             "gateway": gateway_name,
             "vt_symbol": vt_symbol,
-            "requested_at": subscribed.isoformat() if subscribed else None,
+            "requested_at": subscribed[0].isoformat() if subscribed else None,
             "received_at": received[0].isoformat() if received else None,
+            "quote_source": getattr(tick, "_market_quote_source", None) if received else None,
             "age_seconds": age,
             "queried_at": datetime.now(timezone.utc).isoformat(),
             "stale_after_seconds": stale_after_seconds,

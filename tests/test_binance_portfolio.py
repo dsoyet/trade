@@ -476,6 +476,43 @@ def test_native_binance_subscriptions_deduplicate_and_restore(gateway):
     assert dict(packets) == baseline
 
 
+def test_portfolio_cold_depth_and_resubscribe_without_a_ticker(gateway):
+    from datetime import datetime, timezone
+
+    from vnpy.trader.object import SubscribeRequest
+
+    from trading_server.gateways import add_binance_market_unsubscribe
+
+    gateway = armed_gateway(gateway)
+    market = gateway.md_api
+    market.kline_stream = False
+    packets, ticks = [], []
+    gateway.on_tick = ticks.append
+    for connection in (market, market.public_api):
+        connection.wsapp = SimpleNamespace(sock=SimpleNamespace(connected=True))
+        connection.send_packet = packets.append
+    add_binance_market_unsubscribe(gateway)
+    req = SubscribeRequest("QQQUSDT_SWAP_BINANCE", Exchange.GLOBAL)
+    event_time = 1790000000000
+    packet = {"stream": "qqqusdt@depth10", "data": {"E": event_time, "b": [["20", "1"]], "a": [["21", "2"]]}}
+    for cycle in range(2):
+        gateway.subscribe(req)
+        gateway.subscribe(req)
+        market.subscribe_new_channels()
+        assert [p["method"] for p in packets] == ["SUBSCRIBE", "SUBSCRIBE"]
+        market.public_api.on_packet(packet)
+        tick = ticks[-1]
+        assert len(ticks) == cycle + 1 and tick.last_price == 0
+        assert (tick.bid_price_1, tick.ask_price_1) == (20, 21)
+        assert tick.datetime == datetime.fromtimestamp(event_time / 1000, timezone.utc)
+        assert tick._market_quote_source == "depth10"
+        gateway.unsubscribe(req)
+        market.public_api.on_packet(packet)
+        assert len(ticks) == cycle + 1
+        assert [p["method"] for p in packets[-2:]] == ["UNSUBSCRIBE", "UNSUBSCRIBE"]
+        packets.clear()
+
+
 def test_trade_history_explicit_track_empty_failure_and_server_id(gateway):
     gateway = armed_gateway(gateway)
     emitted = []

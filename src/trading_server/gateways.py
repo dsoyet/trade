@@ -83,14 +83,82 @@ def add_binance_market_unsubscribe(gateway):
     if public is not None:
         serialize(public, "on_connected")
 
+        def flush(connection, channels):
+            socket = getattr(getattr(connection, "wsapp", None), "sock", None)
+            if channels and socket and socket.connected:
+                try:
+                    api.send_subscribe_packet(connection, channels)
+                except WebSocketConnectionClosedException:
+                    return
+                channels.clear()
+
+        def flush_new():
+            with mutex:
+                flush(api, api.new_market_channels)
+                flush(public, api.new_public_channels)
+
+        subscribe = api.subscribe
+
+        def subscribe_and_flush(req):
+            with mutex:
+                subscribe(req)
+                flush_new()
+
+        api.subscribe = subscribe_and_flush
+        api.subscribe_new_channels = flush_new
+
+        for method, pending in (("resubscribe_market_channels", "new_market_channels"),
+                                ("resubscribe_public_channels", "new_public_channels")):
+            def resubscribe(original=getattr(api, method), pending=pending):
+                original()
+                getattr(api, pending).clear()
+
+            setattr(api, method, resubscribe)
+
     original_packet = api.on_packet
+    collector = local()
+    emit_tick = gateway.on_tick
+
+    def collect_tick(tick):
+        queue = getattr(collector, "ticks", None)
+        if queue is None:
+            emit_tick(tick)
+        else:
+            tick._market_observed = (datetime.now(timezone.utc), time.monotonic())
+            queue.append(tick)
+
+    gateway.on_tick = collect_tick
 
     def on_packet(packet):
-        name = packet.get("stream", "").split("@", 1)[0] if public else packet.get("s", "")
+        stream = packet.get("stream", "")
+        name, _, channel = stream.partition("@") if public else (packet.get("s", ""), "", "")
+        emitted = []
         with mutex:
             contract = gateway.get_contract_by_name(name.upper()) if name else None
-            if contract and contract.symbol in api.ticks:
+            if contract is None or contract.symbol not in api.ticks:
+                return
+            collector.ticks = emitted
+            try:
+                tick = api.ticks[contract.symbol]
+                if public is not None:
+                    tick._market_quote_update = channel in {"ticker", "depth10"}
+                    if tick._market_quote_update:
+                        tick._market_quote_source = channel
+                    if channel == "depth10":
+                        data = packet["data"]
+                        # vn.py populates the depth book but waits for a trade ticker before emitting it.
+                        if not data["b"] or not data["a"] or not data.get("E"):
+                            return
+                        tick.datetime = datetime.fromtimestamp(data["E"] / 1000, timezone.utc)
                 original_packet(packet)
+                if public is not None and channel == "depth10" and not tick.last_price:
+                    tick.localtime = datetime.now()
+                    gateway.on_tick(copy(tick))
+            finally:
+                collector.ticks = None
+        # Gateway emission calls the Runtime. Never take its lock under the socket lock.
+        for tick in emitted:
+            emit_tick(tick)
 
     api.on_packet = on_packet
 
@@ -570,7 +638,7 @@ def instrument(gateway, kind, status, policy, collision_check, position_complete
                 return
             initialized = True
             transport_healthy = True
-            update(authenticated=True, network=True)
+            update(authenticated=True, network=True, error_code=None)
             sync_ib()
 
         def socket_closed(p):
@@ -651,16 +719,19 @@ def instrument(gateway, kind, status, policy, collision_check, position_complete
         after(api, "updatePortfolio", observe_portfolio)
 
         def ib_error(p):
-            nonlocal transport_healthy
+            nonlocal initialized, transport_healthy
             code = p.get("errorCode")
             if code in (502, 504, 1100, 1300):
                 transport_healthy = False
+                if code != 1100:
+                    initialized = False
                 ib_batches.clear()
                 ib_orders.reset_open_orders()
                 disconnect()
                 update(state="WAITING_MANUAL", error_code=f"IB_{code}")
-            elif code in (1101, 1102):
+            elif code == 1101 or code == 1102 and not transport_healthy:
                 transport_healthy = True
+                initialized = True
                 # Recovery is not proof that prior snapshots are still current.
                 status.connecting(name)
                 update(network=True, authenticated=True)
@@ -837,7 +908,7 @@ def instrument(gateway, kind, status, policy, collision_check, position_complete
                 obj = getattr(gateway, obj_name, None)
             if obj is None:
                 continue
-            if hasattr(obj, "subscribe_new_channels"):
+            if hasattr(obj, "subscribe_new_channels") and getattr(obj, "public_api", None) is None:
                 defer_disconnected_subscriptions(obj)
             if hasattr(obj, "on_connected"):
                 flag = (

@@ -20,6 +20,8 @@ class Status:
                 contracts_seen=False,
                 market_data_connected=False,
                 user_stream_connected=False,
+                **({"user_stream_applicable": False, "trading_events_connected": False}
+                   if g["kind"] == "ib" else {}),
                 orders_initialized=False,
                 historical_orders_initialized=False,
                 trades_initialized=False,
@@ -36,6 +38,10 @@ class Status:
             row = self.rows[name]
             previous_state = row["state"]
             row.update(values)
+            if row["kind"] == "ib":
+                row["trading_events_connected"] = all(row[key] for key in (
+                    "network", "authenticated", "orders_initialized", "trades_initialized",
+                ))
             if "state" not in values:
                 keep_failure = (
                     previous_state
@@ -66,6 +72,7 @@ class Status:
                     and (
                         row["kind"] != "binance_portfolio" or row["orders_initialized"]
                     )
+                    and (row["kind"] != "ib" or row["trading_events_connected"])
                     and streams
                 ):
                     row["state"] = "READY"

@@ -48,7 +48,8 @@ def rpc_record(value, local_zone=None):
     result.datetime = utc_time(value.datetime)
     if isinstance(value, TickData):
         result.localtime = getattr(value, "_rpc_localtime_utc", utc_time(value.localtime))
-        result.__dict__.pop("_rpc_localtime_utc", None)
+        for field in ("_rpc_localtime_utc", "_market_observed", "_market_quote_update", "_market_quote_source"):
+            result.__dict__.pop(field, None)
         if isinstance(value.extra, dict) and isinstance(value.extra.get("bar"), BarData):
             result.extra = {**value.extra, "bar": rpc_record(value.extra["bar"])}
     return result

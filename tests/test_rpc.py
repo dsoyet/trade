@@ -77,7 +77,10 @@ def test_rpc_reports_native_tick_freshness_and_legacy_query(runtime):
         assert state["unsubscribe_reason"] == "NO_GATEWAY_LEVEL_UNSUBSCRIBE_RPC"
         with runtime.mutex:
             # UTC wall-clock correction must not make a two-minute-old tick fresh.
-            runtime.market_receipts[(name, vt_symbol)] = (datetime.now(timezone.utc) + timedelta(hours=1), monotonic() - 120)
+            previous = runtime.market_receipts[(name, vt_symbol)]
+            runtime.market_receipts[(name, vt_symbol)] = (
+                datetime.now(timezone.utc) + timedelta(hours=1), monotonic() - 120, *previous[2:],
+            )
         assert client.get_market_data_state(name, vt_symbol)["state"] == "stale"
         runtime.status.disconnected(name)
         assert client.get_market_data_state(name, vt_symbol)["state"] == "disconnected"
