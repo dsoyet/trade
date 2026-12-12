@@ -1,6 +1,8 @@
-"""One-shot identity acceptance sidecar. Has no order, grant or generic RPC dispatcher."""
+"""Trading Server identity sidecar. Has no order, grant or generic RPC dispatcher."""
 
 import hashlib
+import itertools
+import re
 import json
 import os
 import secrets
@@ -33,7 +35,7 @@ def verify(cfg, peer, challenge, packet):
         review["instance"] == cfg["instance"]
         and review["audience"] == cfg["audience"]
         and body["run"] == review["run"]
-        and len(body["run"]) == 32,
+        and re.fullmatch("[0-9a-f]{32}", body["run"]),
         "INSTANCE",
     )
     Ed25519PublicKey.from_public_bytes(bytes.fromhex(review["public_key"])).verify(
@@ -53,7 +55,7 @@ def verify(cfg, peer, challenge, packet):
     return digest(review)
 
 
-def serve(cfg):
+def serve(cfg, persistent=False):
     from vnpy.rpc import RpcClient
     from cryptography.exceptions import InvalidSignature
 
@@ -65,8 +67,17 @@ def serve(cfg):
     rpc.start(endpoint + ":4101", endpoint + ":4102")
     try:
         with socket.socket(socket.AF_UNIX if local else socket.AF_INET) as listener:
-            listener.settimeout(150)
+            listener.settimeout(None if persistent else 150)
             if local:
+                path = Path(cfg["socket"])
+                if persistent and path.is_socket() and not path.is_symlink():
+                    with socket.socket(socket.AF_UNIX) as check:
+                        try:
+                            check.connect(str(path))
+                        except ConnectionRefusedError:
+                            path.unlink()
+                        else:
+                            raise RuntimeError("socket in use")
                 listener.bind(cfg["socket"])
                 os.chmod(cfg["socket"], 0o660)
             else:
@@ -74,7 +85,7 @@ def serve(cfg):
             listener.listen(4)
             print("listening", flush=True)
             previous = None
-            for _ in range(10):
+            for _ in itertools.count() if persistent else range(10):
                 raw, addr = listener.accept()
                 with raw:
                     if not local and addr[0] != cfg["source"]:
@@ -118,6 +129,8 @@ def serve(cfg):
                                 status["pid"],
                                 flush=True,
                             )
+                            if persistent:
+                                continue
                             if previous:
                                 return
                             previous = binding
@@ -126,6 +139,11 @@ def serve(cfg):
                         ValueError,
                         KeyError,
                         TypeError,
+                        IndexError,
+                        AttributeError,
+                        RecursionError,
+                        RuntimeError,
+                        OverflowError,
                         InvalidSignature,
                     ) as exc:
                         print("rejected", type(exc).__name__, flush=True)
@@ -155,9 +173,13 @@ def probe(cfg):
 
 if __name__ == "__main__":
     cfg = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8-sig"))
-    if sys.argv[1] == "serve":
+    if sys.argv[1] == "daemon":
+        serve(cfg, persistent=True)
+    elif sys.argv[1] == "serve":
         serve(cfg)
     elif sys.argv[1] == "probe":
+        if "socket" not in cfg and os.environ.get("CREDENTIALS_DIRECTORY"):
+            cfg["key"] = str(Path(os.environ["CREDENTIALS_DIRECTORY"]) / "identity.key")
         probe(cfg)
     else:
         raise SystemExit(2)
