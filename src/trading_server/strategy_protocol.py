@@ -4,7 +4,6 @@ import hashlib
 import json
 import re
 import socket
-import ssl
 import struct
 from contextlib import contextmanager
 from pathlib import Path
@@ -36,15 +35,6 @@ def frame(stream, limit=MAX_FRAME):
     return json.loads(raw)
 
 
-def tls_context(config, server):
-    purpose = ssl.Purpose.CLIENT_AUTH if server else ssl.Purpose.SERVER_AUTH
-    ctx = ssl.create_default_context(purpose, cafile=config["ca"])
-    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
-    ctx.verify_mode = ssl.CERT_REQUIRED
-    ctx.load_cert_chain(config["cert"], config["key"])
-    return ctx
-
-
 def unix_peer(sock):
     pid, uid, _ = struct.unpack(
         "3i", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
@@ -61,12 +51,25 @@ def channel(cfg):
             require(unix_peer(sock)[0] == cfg["server_uid"], "WRONG_SERVICE_UID")
             yield sock
     else:
-        ctx = tls_context(cfg, False)
         with socket.create_connection((cfg["host"], cfg["port"]), timeout=10) as sock:
-            with ctx.wrap_socket(
-                sock, server_hostname=cfg["server_name"]
-            ) as connection:
-                yield connection
+            yield sock
+
+
+def decision(cfg, fields):
+    """Control peer has no order methods. Never retry an ambiguous decision."""
+    with channel(cfg) as sock, sock.makefile("rb") as stream:
+        challenge = frame(stream, 256)
+        sock.sendall(
+            encode(
+                {
+                    "challenge": challenge,
+                    "decision": dict(fields, audience=cfg["audience"]),
+                }
+            )
+            + b"\n"
+        )
+        result = frame(stream)
+        require(result.get("ok") is True, result.get("error", "DECISION_FAILED"))
 
 
 class StrategyClient:
@@ -149,9 +152,6 @@ class StrategyClient:
     def from_file(cls, path, binding):
         path = Path(path)
         cfg = json.loads(path.read_text(encoding="utf8"))
-        if "socket" not in cfg:
-            for name in ("ca", "key", "cert"):
-                cfg[name] = str(path.parent / cfg[name])
         return cls(cfg, binding)
 
 

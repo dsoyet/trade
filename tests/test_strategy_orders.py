@@ -132,7 +132,13 @@ def setup(tmp_path):
         ),
     )
     engine = StrategyOrders(
-        runtime, dict(audience="local", enabled=True, stop_file=str(tmp_path / "stop"))
+        runtime,
+        dict(
+            audience="local",
+            enabled=True,
+            execution_enabled=True,
+            stop_file=str(tmp_path / "stop"),
+        ),
     )
     return engine, grant(engine), gate
 
@@ -400,3 +406,21 @@ def test_checkpoint_does_not_replay(setup, lost):
     if not lost:
         assert result["active_orders"] == 1
     assert g.rest_api.add_request.call_count == 1
+
+
+def test_execution_switch_independent_of_grants(setup):
+    engine, client, gate = setup
+    assert call(engine, client, "check")["ok"]
+    for flag in (False, None, "true"):
+        engine.cfg["execution_enabled"] = flag
+        assert (
+            call(engine, client, "submit", id="closed", order=LIMIT)["error"]
+            == "EXECUTION_DISABLED"
+        )
+        assert (
+            call(engine, client, "cancel", id="cancel", order={"vt_orderid": "TEST.0"})[
+                "error"
+            ]
+            == "EXECUTION_DISABLED"
+        )
+    gate.rest_api.add_request.assert_not_called()

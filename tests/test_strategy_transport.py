@@ -1,83 +1,19 @@
 """Ephemeral, loopback-only authentication tests. Also runnable on an isolated Linux builder."""
 
-import hashlib
 import os
 import socket
-import ssl
 from contextlib import closing
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import time
 from types import SimpleNamespace
 from uuid import uuid4
 
-from cryptography import x509
-from cryptography.hazmat.primitives import serialization, hashes
-from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.x509.oid import NameOID
 
 from trading_server.strategy_orders import StrategyOrders, account_hash
 from trading_server.strategy_protocol import StrategyClient, digest
 from trading_server.strategy_grants import approve, revoke
 from trading_server.strategy_rpc import StrategyListener
-
-
-def certificates(folder):
-    now = datetime.now(UTC)
-
-    def create(name, parent=None):
-        key = ec.generate_private_key(ec.SECP256R1())
-        subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, name)])
-        builder = (
-            x509.CertificateBuilder()
-            .subject_name(subject)
-            .public_key(key.public_key())
-            .issuer_name(parent[0].subject if parent else subject)
-            .serial_number(x509.random_serial_number())
-            .not_valid_before(now - timedelta(minutes=1))
-            .not_valid_after(now + timedelta(seconds=-10 if name == "expired" else 600))
-            .add_extension(
-                x509.BasicConstraints(ca=parent is None, path_length=None), True
-            )
-            .add_extension(x509.SubjectAlternativeName([x509.DNSName(name)]), False)
-        )
-        if not parent:
-            builder = builder.add_extension(
-                x509.KeyUsage(
-                    False, False, False, False, False, True, True, False, False
-                ),
-                True,
-            )
-        ski = x509.SubjectKeyIdentifier.from_public_key(key.public_key())
-        builder = builder.add_extension(ski, False).add_extension(
-            x509.AuthorityKeyIdentifier.from_issuer_public_key(
-                (parent[1] if parent else key).public_key()
-            ),
-            False,
-        )
-        cert = builder.sign(parent[1] if parent else key, hashes.SHA256())
-        (folder / (name + ".crt")).write_bytes(
-            cert.public_bytes(serialization.Encoding.PEM)
-        )
-        (folder / (name + ".key")).write_bytes(
-            key.private_bytes(
-                serialization.Encoding.PEM,
-                serialization.PrivateFormat.PKCS8,
-                serialization.NoEncryption(),
-            )
-        )
-        return cert, key
-
-    ca = create("authority")
-    create("localhost", ca)
-    client = create("worker", ca)
-    create("another", ca)
-    create("expired", ca)
-    return (
-        "tls:"
-        + hashlib.sha256(client[0].public_bytes(serialization.Encoding.DER)).hexdigest()
-    )
 
 
 def exercise(folder, local):
@@ -87,20 +23,9 @@ def exercise(folder, local):
         worker = dict(cfg, server_uid=os.getuid())
         peer = f"unix:{os.getuid()}:{os.getpid()}"
     else:
-        peer = certificates(folder)
-        cfg.update(
-            host="127.0.0.1",
-            port=0,
-            cert=str(folder / "localhost.crt"),
-            key=str(folder / "localhost.key"),
-            ca=str(folder / "authority.crt"),
-        )
-        worker = dict(
-            cfg,
-            server_name="localhost",
-            cert=str(folder / "worker.crt"),
-            key=str(folder / "worker.key"),
-        )
+        peer = "vpc:127.0.0.1"
+        cfg.update(host="127.0.0.1", port=0, source="127.0.0.1")
+        worker = dict(cfg)
     gate = SimpleNamespace(source_account="local-test")
     status = dict(authenticated=True, state="READY", account_initialized=True)
     runtime = SimpleNamespace(
@@ -162,32 +87,14 @@ def exercise(folder, local):
             approve(db, *values, digest(values))
         assert client.call("check")["ok"]
         assert client.read("accounts")["items"][0]["available"] == 1
-        if not local:
-            client.cfg = worker | dict(
-                cert=str(folder / "expired.crt"), key=str(folder / "expired.key")
-            )
-            try:
-                client.call("check")
-                raise AssertionError("expired certificate")
-            except (OSError, PermissionError):
-                pass
-            client.cfg = worker | dict(server_name="wrong.invalid")
-            try:
-                client.call("check")
-                raise AssertionError("wrong server")
-            except ssl.SSLCertVerificationError:
-                pass
-            client.cfg = worker | dict(
-                cert=str(folder / "another.crt"), key=str(folder / "another.key")
-            )
-        else:
+        if local:
             client.cfg = worker | dict(server_uid=os.getuid() + 1)
-        try:
-            client.call("check")
-            raise AssertionError("wrong peer")
-        except PermissionError as exc:
-            assert str(exc) in ("NO_GRANT", "WRONG_SERVICE_UID")
-        client.cfg = worker
+            try:
+                client.call("check")
+                raise AssertionError("wrong peer")
+            except PermissionError as exc:
+                assert str(exc) == "WRONG_SERVICE_UID"
+            client.cfg = worker
         with closing(engine.connect()) as db, db:
             revoke(db, client.run)
         try:
@@ -208,4 +115,4 @@ def test_transports(tmp_path):
 if __name__ == "__main__":
     with TemporaryDirectory() as directory:
         test_transports(Path(directory))
-    print("mTLS passed; SO_PEERCRED tested:", hasattr(socket, "SO_PEERCRED"))
+    print("VPC passed; SO_PEERCRED tested:", hasattr(socket, "SO_PEERCRED"))

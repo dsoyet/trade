@@ -69,10 +69,15 @@ class StrategyOrders(OrderRpc):
             return {"error": code}
 
     def register(self, peer, challenge, body, signature):
-        # Registration contains no authority. A local operator must independently
-        # compare the whole document with the trusted launcher's review file.
+        # A registration alone carries no authority.
         review = body["args"]["review"]
         validate(review)
+        if self.cfg.get("web_review"):
+            require(
+                "source" in body["args"]
+                and review["scope"]["gateway"] == self.cfg["gateway"],
+                "GATEWAY_OR_SOURCE",
+            )
         require(
             review["audience"] == self.cfg["audience"]
             and body["run"] == review["run"]
@@ -114,9 +119,18 @@ class StrategyOrders(OrderRpc):
                     "PENDING_REVIEW",
                     review["run"],
                 )
+            if "source" in body["args"]:
+                from .strategy_review import snapshot, fingerprint
+
+                return {
+                    "registered": True,
+                    "expected": fingerprint(snapshot(db, review["run"])),
+                    "execution": self.cfg.get("execution_enabled") is True,
+                }
         return {"registered": True}
 
     def process(self, peer, challenge, packet):
+        require(isinstance(packet, list) and len(packet) == 2, "RUNNER_ONLY")
         body, signature = packet
         require(
             set(body) == {"run", "binding", "action", "args"}
@@ -289,6 +303,7 @@ class StrategyOrders(OrderRpc):
             "ACCOUNT_NOT_READY",
         )
         if self.action in ("submit", "cancel"):
+            require(self.cfg.get("execution_enabled") is True, "EXECUTION_DISABLED")
             require(
                 self.runtime.policy.allow_trading
                 and row.get("trading_ready", True)

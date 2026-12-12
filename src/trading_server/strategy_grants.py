@@ -122,9 +122,7 @@ def init(db):
 
 def approve(db, review, peer, account_hash, expires, confirmation):
     validate(review)
-    require(
-        re.fullmatch(r"unix:[0-9]+:[0-9]+|tls:[0-9a-f]{64}", peer), "SERVICE_IDENTITY"
-    )
+    require(re.fullmatch(r"unix:[0-9]+:[0-9]+|vpc:[0-9.]+", peer), "SERVICE_IDENTITY")
     require(re.fullmatch("[0-9a-f]{64}", account_hash), "ACCOUNT_BINDING")
     require(type(expires) is int and expires > time(), "EXPIRED")
     require(

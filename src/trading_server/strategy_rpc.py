@@ -1,16 +1,15 @@
 """Dedicated one-request JSON channel. No method registration on vn.py or MCP."""
 
-import hashlib
 import ipaddress
 import secrets
 import socket
 import socketserver
-from contextlib import nullcontext
 from pathlib import Path
 from threading import Thread
 
 from .strategy_orders import StrategyOrders
-from .strategy_protocol import encode, frame, require, tls_context, unix_peer
+from .strategy_review import decide, is_manager
+from .strategy_protocol import encode, frame, require, unix_peer
 
 
 class StrategyListener:
@@ -25,32 +24,55 @@ class StrategyListener:
         if not local:
             require(hasattr(runtime.rpc, "transaction_guard"), "SIGNED_GUARD_REQUIRED")
         engine = StrategyOrders(runtime, {**config, "stop_file": policy["stop_file"]})
-        tls = None if local else tls_context(config, True)
+        if not local:
+            require(
+                ipaddress.IPv4Address(config["source"]).is_private,
+                "PRIVATE_SOURCE_REQUIRED",
+            )
 
         class Handler(socketserver.BaseRequestHandler):
             def handle(self):
+                if (
+                    not local
+                    and config.get("source")
+                    and self.client_address[0] != config["source"]
+                ):
+                    return
                 self.request.settimeout(8)
                 try:
-                    connection = (
-                        nullcontext(self.request)
-                        if local
-                        else tls.wrap_socket(self.request, server_side=True)
-                    )
-                    with connection as sock, sock.makefile("rb") as stream:
+                    sock = self.request
+                    with sock.makefile("rb") as stream:
                         if local:
                             uid, pid = unix_peer(sock)
                             peer = f"unix:{uid}:{pid}"
                         else:
-                            peer = (
-                                "tls:"
-                                + hashlib.sha256(
-                                    sock.getpeercert(binary_form=True)
-                                ).hexdigest()
-                            )
+                            peer = "vpc:" + self.client_address[0]
                         challenge = secrets.token_hex(32)
                         sock.sendall(encode(challenge) + b"\n")
                         packet = frame(stream, 1024 * 1024)
-                        result = engine.handle(peer, challenge, packet)
+                        if (
+                            config.get("web_review")
+                            and isinstance(packet, dict)
+                            and is_manager(config, peer)
+                        ):
+                            try:
+                                require(
+                                    isinstance(packet, dict)
+                                    and packet.get("challenge") == challenge,
+                                    "DECISION_ONLY",
+                                )
+                                decide(engine, peer, packet["decision"])
+                                result = {"ok": True}
+                            except (
+                                PermissionError,
+                                ValueError,
+                                TypeError,
+                                KeyError,
+                                OverflowError,
+                            ) as exc:
+                                result = {"error": engine.error_code(exc)}
+                        else:
+                            result = engine.handle(peer, challenge, packet)
                         sock.sendall(encode(result) + b"\n")
                 except (OSError, ValueError, TypeError, RecursionError):
                     return
@@ -73,6 +95,11 @@ class StrategyListener:
                     else:
                         raise RuntimeError("STRATEGY_SOCKET_BUSY")
             self.server = socketserver.UnixStreamServer(str(self.path), Handler)
+            if config.get("socket_group"):
+                import os
+                import grp
+
+                os.chown(self.path, -1, grp.getgrnam(config["socket_group"]).gr_gid)
             self.path.chmod(0o660)
         else:
             host = config["host"]

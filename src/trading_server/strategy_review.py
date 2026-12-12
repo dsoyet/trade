@@ -1,4 +1,4 @@
-"""Only the independent reviewer inside Trading Server calls decide()."""
+"""Validate runner registration and decisions from the regional Manager."""
 
 import ast
 from contextlib import closing
@@ -8,6 +8,14 @@ from time import time
 from .strategy_grants import approve, revoke, validate
 from .strategy_protocol import digest, require
 from .order_rpc import canonical, utc_now
+
+
+def is_manager(cfg, peer):
+    if peer.startswith("unix:"):
+        import pwd
+
+        return pwd.getpwuid(int(peer.split(":")[1])).pw_name == cfg.get("manager_user")
+    return peer == "vpc:" + cfg["source"]
 
 
 def submitted(engine, db, peer, args):
@@ -44,7 +52,7 @@ def submitted(engine, db, peer, args):
             "SERVICE_IDENTITY",
         )
     else:
-        require(peer == engine.cfg.get("runner_peer"), "SERVICE_IDENTITY")
+        require(peer == "vpc:" + engine.cfg["source"], "SERVICE_IDENTITY")
     doc = dict(source=source, name=meta["name"], resume=args["resume"])
     db.execute(
         "INSERT INTO strategy_reviews VALUES(?,?,?,?)",
@@ -67,14 +75,38 @@ def snapshot(db, run):
 
 
 def fingerprint(row):
-    return digest({k: v for k, v in row.items() if k != "seen"})
+    return digest([row[k] for k in ("review", "peer", "account_hash", "document")])
 
 
-def decide(engine, subject, run, expected, action, expires):
+def decide(engine, peer, request):
     from .strategy_orders import account_hash
     from .trading_accounts import trading_account
 
-    require(subject and subject == engine.cfg.get("review_subject"), "SUBJECT")
+    require(
+        engine.cfg.get("web_review") is True and is_manager(engine.cfg, peer),
+        "MANAGER_ONLY",
+    )
+    require(
+        set(request)
+        == {
+            "run",
+            "instance",
+            "version",
+            "expected",
+            "action",
+            "expires",
+            "audience",
+            "resume",
+            "session",
+        },
+        "DECISION_FIELDS",
+    )
+    run, expected, action, expires = [
+        request[k] for k in ("run", "expected", "action", "expires")
+    ]
+    subject = request["session"]
+    require(isinstance(subject, str) and len(subject) == 64, "SESSION")
+    require(type(expires) is int and 0 <= expires < 2**63, "EXPIRY")
     with closing(engine.connect()) as db, db:
         db.execute("BEGIN IMMEDIATE")
         row = snapshot(db, run)
@@ -82,6 +114,10 @@ def decide(engine, subject, run, expected, action, expires):
         validate(review)
         require(
             review["audience"] == engine.cfg["audience"]
+            and review["audience"] == request["audience"]
+            and review["version"] == request["version"]
+            and review["instance"] == request["instance"]
+            and row["document"]["resume"] is request["resume"]
             and fingerprint(row) == expected,
             "STALE_REVIEW",
         )
@@ -93,6 +129,13 @@ def decide(engine, subject, run, expected, action, expires):
         else:
             require(row["decision"] == "pending" and row["expires"] is None, "USED")
             if action == "approve":
+                require(name == engine.cfg["gateway"], "GATEWAY")
+                if row["document"]["resume"] and "submit" in scope["permissions"]:
+                    require(
+                        {"position.read", "order.read", "trade.read"}
+                        <= set(scope["permissions"]),
+                        "RECOVERY_READ_REQUIRED",
+                    )
                 require(0 <= time() - row["seen"] < 10, "RUN_OFFLINE")
                 require(
                     engine.cfg.get("web_review") is True
