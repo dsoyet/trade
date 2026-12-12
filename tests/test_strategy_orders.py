@@ -364,3 +364,39 @@ def test_disabled_listener_and_mcp_limit_boundary(setup):
         call(engine, c, "submit", id="off", order=LIMIT)["error"] == "TRADING_DISABLED"
     )
     g.rest_api.add_request.assert_not_called()
+
+
+def test_checkpoint_requires_new_grant_and_live_tables(setup):
+    engine, old, _ = setup
+    new = grant(engine)
+
+    def check(c):
+        return call(engine, c, "reconcile", previous_run=old.run)
+
+    assert check(new)["error"] == "PREVIOUS_GRANT_UNVERIFIED"
+    assert call(engine, old, "retire")["ok"]
+    assert check(grant(engine, ["market.read", "submit"]))["error"] == "READ_FORBIDDEN"
+    assert check(new) == dict(positions=1, active_orders=0, trades=0, unsettled=0)
+    engine.runtime.status.snapshot()[G]["trades_initialized"] = False
+    assert check(new)["error"] == "TABLE_NOT_READY"
+
+
+@pytest.mark.parametrize("lost", [True, False])
+def test_checkpoint_does_not_replay(setup, lost):
+    engine, old, g = setup
+    if lost:
+        g.rest_api.add_request.side_effect = TimeoutError
+    order = call(engine, old, "submit", id="first", order=LIMIT)
+    if not lost:
+        report(g, order, "PARTIALLY_FILLED", "0.01")
+    original = engine.runtime.rpc.table_rows
+    engine.runtime.rpc.table_rows = lambda table, gate: (
+        original(table, gate) if table == "orders" else []
+    )
+    assert call(engine, old, "retire")["ok"]
+    engine = StrategyOrders(engine.runtime, engine.cfg)
+    result = call(engine, grant(engine), "reconcile", previous_run=old.run)
+    assert result["unsettled"] == 1, result
+    if not lost:
+        assert result["active_orders"] == 1
+    assert g.rest_api.add_request.call_count == 1

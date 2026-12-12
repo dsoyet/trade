@@ -140,7 +140,8 @@ class StrategyOrders(OrderRpc):
         self.gate = self.runtime.main.gateways[self.gateway]
         action, args = body["action"], body["args"]
         require(
-            action in ("check", "read", "operation", "submit", "cancel", "retire")
+            action
+            in ("check", "read", "operation", "submit", "cancel", "retire", "reconcile")
             and isinstance(args, dict),
             "INVALID_ACTION",
         )
@@ -155,6 +156,8 @@ class StrategyOrders(OrderRpc):
             self.active(db)
             if action == "check":
                 return {"ok": True, "expires": grant["expires"]}
+            if action == "reconcile":
+                return self.reconcile(db, review, args)
             if action == "read":
                 table = args["table"]
                 require(
@@ -330,6 +333,74 @@ class StrategyOrders(OrderRpc):
             values["datetime"] = data.datetime.isoformat() if data.datetime else None
             items.append(values)
         return {"items": items, "state": "initialized"}
+
+    def reconcile(self, db, review, args):
+        # Never dispatch or return previous-run order data here. Registration
+        # and approval of this run, including all three read scopes, come first.
+        tables = ("positions", "orders", "trades")
+        require(
+            set(args) == {"previous_run"}
+            and all(READ[t] in self.scope_data["permissions"] for t in tables),
+            "READ_FORBIDDEN",
+        )
+        prior = db.execute(
+            "SELECT * FROM strategy_grants WHERE run=?", (args["previous_run"],)
+        ).fetchone()
+        require(
+            prior
+            and (prior["revoked"] or prior["expires"] <= time())
+            and prior["account_hash"] == self.grant["account_hash"],
+            "PREVIOUS_GRANT_UNVERIFIED",
+        )
+        saved = json.loads(prior["review"])
+        require(
+            all(
+                saved[k] == review[k]
+                for k in ("instance", "version", "audience", "scope")
+            ),
+            "RECOVERY_BINDING_CHANGED",
+        )
+        views = self.runtime.rpc.read_on_event_thread(
+            lambda: {t: self.read(t)["items"] for t in tables}
+        )
+        self.active(db)
+        # A checkpoint can precede later unsuccessful restarts. Check the
+        # whole instance journal, not just IDs supplied by a script.
+        pending = 0
+        for row in db.execute(
+            """SELECT i.*, g.review AS binding, g.account_hash AS owner
+            FROM intents i JOIN strategy_grants g ON i.actor='strategy:'||g.run
+            WHERE i.gateway=? AND i.account=? AND i.status NOT IN ('FILLED','CANCELLED','REJECTED')""",
+            (self.gateway, self.scope_data["account"]),
+        ).fetchall():
+            origin = json.loads(row["binding"])
+            if (
+                origin["instance"] != review["instance"]
+                or origin["audience"] != review["audience"]
+            ):
+                continue
+            require(row["owner"] == self.grant["account_hash"], "ACCOUNT_CHANGED")
+            if self.result(db, row, self.gate)["state"] not in FINAL:
+                pending += 1
+        active = sum(
+            o.get("status") not in {"ALLTRADED", "CANCELLED", "REJECTED"}
+            for o in views["orders"]
+        )
+        self.active(db)
+        self.audit(
+            db,
+            self.actor,
+            "reconcile",
+            self.scope_data,
+            "BLOCKED" if pending or active else "CHECKED",
+            prior["run"],
+        )
+        return {
+            "positions": len(views["positions"]),
+            "active_orders": active,
+            "trades": len(views["trades"]),
+            "unsettled": pending,
+        }
 
     def reserve(self, db, order):
         symbol = order["vt_symbol"]
