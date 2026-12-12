@@ -209,12 +209,15 @@ class OrderRpc:
             raise ValueError("UM_PERPETUAL_REQUIRED")
         if order["reduce_only"] and gate.hedged is not False:
             raise ValueError("REDUCE_ONLY_REQUIRES_ONE_WAY_MODE")
-        price, volume = (decimal(order[key]) for key in ("price", "volume"))
+        # Only the separate strategy validator admits native portfolio MARKET.
+        market = order["order_type"] == "MARKET"
+        price = Decimal(0) if market else decimal(order["price"])
+        volume = decimal(order["volume"])
         size = Decimal(str(contract.size))
         notional = price * volume * size
         if size <= 0:
             raise PermissionError("ORDER_LIMIT_EXCEEDED")
-        req = OrderRequest(native_symbol, Exchange.GLOBAL, Direction[order["direction"]], OrderType.LIMIT,
+        req = OrderRequest(native_symbol, Exchange.GLOBAL, Direction[order["direction"]], OrderType[order["order_type"]],
                            volume, price, Offset[order["offset"]])
         req.extra = {"post_only": order["post_only"]}
         params = gate.prepare_order(req)
@@ -224,7 +227,7 @@ class OrderRpc:
         return gate, params, {
             "contract": {"vt_symbol": contract.vt_symbol, "multiplier": str(size), "quantity_unit": "base_asset",
                          "price_tick": str(contract.pricetick), "quantity_step": str(contract.min_volume)},
-            "quote": quote, "notional": format(notional, "f"), "notional_asset": gate.rules[params["symbol"]]["quoteAsset"],
+            "quote": quote, "notional": None if market else format(notional, "f"), "notional_asset": gate.rules[params["symbol"]]["quoteAsset"],
             "margin_estimate": None, "fee_estimate": None,
             "checks": {"permission": True, "contract_rules": True, "fresh_account": True},
             "unconfirmed": ["exchange_acceptance", "incremental_margin", "fee", "matching_engine_price_bands"],
@@ -370,11 +373,41 @@ class OrderRpc:
             return result | {"state": "ACCEPTED", "broker_state": state}
         return result
 
+    def plan(self, db, action, order, permission, digest, gate):
+        ib = hasattr(gate, "ib_orders")
+        spot = hasattr(gate, "spot_orders")
+        params = native = venue_id = None
+        if action == "submit":
+            gate, params, checks = self.prepare(order, permission)
+            venue_id = "ct" + digest[:28]
+            key = venue_id if ib else params["symbol"] + ":" + venue_id
+        else:
+            gate, native = self.cancel_target(order)
+            key = gate.spot_orders.cancel_key(native) if spot else native.orderid
+            checks = {"owned_gateway_account": True, "active_order": True}
+        native_id = (order["vt_orderid"] if action == "cancel" else
+                     None if ib or spot else order["gateway"] + "." + key)
+        evidence = {"order_key": key, "vt_orderid": native_id,
+                    "gateway_received": False, "checks": checks.get("checks", checks)}
+        return evidence, (params, venue_id, native)
+
+    def dispatch(self, action, gate, plan, evidence):
+        params, venue_id, native = plan
+        key = evidence["order_key"]
+        ib = hasattr(gate, "ib_orders")
+        spot = hasattr(gate, "spot_orders")
+        if action == "submit":
+            getattr(gate, "ib_orders", getattr(gate, "spot_orders", gate)).place_prepared_order(params, venue_id)
+        elif ib:
+            gate.ib_orders.cancel(native)
+        elif spot:
+            gate.spot_orders.cancel(key)
+        else:
+            gate.cancel_order(native.create_cancel_request())
+
     def execute(self, actor, scopes, expires, action, payload, order, permission, request_id):
         digest = request_id
         gate = self.runtime.main.gateways[order["gateway"]]
-        ib = hasattr(gate, "ib_orders")
-        spot = hasattr(gate, "spot_orders")
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             existing = db.execute("SELECT * FROM intents WHERE id=?", (digest,)).fetchone()
@@ -383,18 +416,7 @@ class OrderRpc:
                         or existing["normalized"] != canonical(order) or existing["raw"] != canonical(payload)):
                     raise PermissionError("CONFLICTING_CLIENT_ORDER_ID")
                 return self.result(db, existing, gate)
-            if action == "submit":
-                gate, params, checks = self.prepare(order, permission)
-                venue_id = "ct" + digest[:28]
-                key = venue_id if ib else params["symbol"] + ":" + venue_id
-            else:
-                gate, native = self.cancel_target(order)
-                key = gate.spot_orders.cancel_key(native) if spot else native.orderid
-                checks = {"owned_gateway_account": True, "active_order": True}
-            native_id = (order["vt_orderid"] if action == "cancel" else
-                         None if ib or spot else order["gateway"] + "." + key)
-            evidence = {"order_key": key, "vt_orderid": native_id,
-                        "gateway_received": False, "checks": checks.get("checks", checks)}
+            evidence, plan = self.plan(db, action, order, permission, digest, gate)
             db.execute("INSERT INTO intents VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                        (digest, action, actor, order["gateway"], order["account"], order["client_order_id"],
                         canonical(payload), canonical(order), utc_now(), "UNKNOWN", canonical(evidence)))
@@ -403,14 +425,7 @@ class OrderRpc:
         try:
             if not self.permissions(actor, scopes, expires, order["gateway"], order["account"])["actions"][action]:
                 raise PermissionError("TRADING_ACTION_FORBIDDEN")
-            if action == "submit":
-                getattr(gate, "ib_orders", getattr(gate, "spot_orders", gate)).place_prepared_order(params, venue_id)
-            elif ib:
-                gate.ib_orders.cancel(native)
-            elif spot:
-                gate.spot_orders.cancel(key)
-            else:
-                gate.cancel_order(native.create_cancel_request())
+            self.dispatch(action, gate, plan, evidence)
             evidence["gateway_received"] = True
             state = "PENDING"
         except Exception:

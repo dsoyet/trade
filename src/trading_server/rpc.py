@@ -85,11 +85,12 @@ class CentralRpcEngine(RpcEngine):
         elif "transactional_rpc" in runtime.cfg:
             from trading_mcp.phase1_guard import TradingGuard
 
-            TradingGuard(
+            self.transaction_guard = TradingGuard(
                 self.main_engine,
                 runtime.cfg["transactional_rpc"],
                 runtime.root / "mcp-trading-operations.sqlite3",
-            ).install(self.server)
+            )
+            self.transaction_guard.install(self.server)
 
     def load_setting(self):
         # The shared server config is authoritative; never inherit wildcard defaults.
