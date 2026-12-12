@@ -123,10 +123,19 @@ class CentralRpcEngine(RpcEngine):
             raise ValueError("UNKNOWN_GATEWAY")
 
         def capture():
+            status = runtime.snapshot()["gateways"][gateway_name]
+            cfg = getattr(runtime, "cfg", {}).get("strategy_rpc", {})
+            if getattr(runtime, "strategy_rpc", None) and cfg.get("web_review"):
+                from .strategy_review import capabilities, gateways
+                if gateway_name in gateways(cfg):
+                    status["strategy"] = dict(
+                        capabilities(status["kind"]),
+                        execution_enabled=cfg.get("execution_enabled") is True,
+                    )
             return dict(
                 instance_id=runtime.instance_id,
                 sequence=self.sequence,
-                status=runtime.snapshot()["gateways"][gateway_name],
+                status=status,
                 account_positions={
                     table: runtime.snapshots.view(gateway_name, table)
                     for table in ("accounts", "positions")

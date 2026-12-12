@@ -10,6 +10,27 @@ from .strategy_protocol import digest, require
 from .order_rpc import canonical, utc_now
 
 
+def gateways(cfg):
+    return cfg.get("gateways", [cfg.get("gateway")])
+
+
+def capabilities(kind):
+    if kind == "qmt":
+        sides = ["LONG:OPEN", "SHORT:CLOSE"]
+    else:
+        offsets = {
+            "binance_spot": ["NONE"],
+            "ib": ["NONE"],
+            "binance_portfolio": ["OPEN", "CLOSE"],
+            "ctp": ["OPEN", "CLOSE", "CLOSETODAY", "CLOSEYESTERDAY"],
+        }[kind]
+        sides = [f"{side}:{offset}" for side in ("LONG", "SHORT") for offset in offsets]
+    return dict(
+        types=["LIMIT", "MARKET"] if kind == "binance_portfolio" else ["LIMIT"],
+        sides=sides,
+    )
+
+
 def is_manager(cfg, peer):
     if peer.startswith("unix:"):
         import pwd
@@ -129,7 +150,7 @@ def decide(engine, peer, request):
         else:
             require(row["decision"] == "pending" and row["expires"] is None, "USED")
             if action == "approve":
-                require(name == engine.cfg["gateway"], "GATEWAY")
+                require(name in gateways(engine.cfg), "GATEWAY")
                 if row["document"]["resume"] and "submit" in scope["permissions"]:
                     require(
                         {"position.read", "order.read", "trade.read"}
@@ -161,14 +182,11 @@ def decide(engine, peer, request):
                     }
                 )
                 require(set(scope["symbols"]) <= contracts, "CONTRACT")
-                sides = {
-                    "qmt": {"LONG:OPEN", "SHORT:CLOSE"},
-                    "binance_spot": {"LONG:NONE", "SHORT:NONE"},
-                }
+                policy = capabilities(kind)
                 for rule in scope["rules"].values():
                     require(
-                        set(rule["types"]) == {"LIMIT"}
-                        and set(rule["sides"]) <= sides.get(kind, set()),
+                        set(rule["types"]) <= set(policy["types"])
+                        and set(rule["sides"]) <= set(policy["sides"]),
                         "UNSUPPORTED_RULE",
                     )
                 values = [review, row["peer"], row["account_hash"], expires]

@@ -13,6 +13,7 @@ from .order_rpc import OrderRpc, FINAL, ORDER_FIELDS, decimal, canonical
 from .strategy_grants import READ, init, validate
 from .strategy_protocol import VERSION, digest, encode, request_id, require
 from .trading_accounts import trading_account
+from .strategy_review import gateways
 from .time_semantics import rpc_record
 
 
@@ -75,7 +76,7 @@ class StrategyOrders(OrderRpc):
         if self.cfg.get("web_review"):
             require(
                 "source" in body["args"]
-                and review["scope"]["gateway"] == self.cfg["gateway"],
+                and review["scope"]["gateway"] in gateways(self.cfg),
                 "GATEWAY_OR_SOURCE",
             )
         require(
@@ -189,6 +190,8 @@ class StrategyOrders(OrderRpc):
         self.actor = "strategy:" + grant["run"]
         self.scope_data = s = review["scope"]
         self.gateway = s["gateway"]
+        if self.cfg.get("web_review"):
+            require(self.gateway in gateways(self.cfg), "GATEWAY")
         self.kind = self.runtime.entry(self.gateway)["kind"]
         self.gate = self.runtime.main.gateways[self.gateway]
         action, args = body["action"], body["args"]
