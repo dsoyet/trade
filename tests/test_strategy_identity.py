@@ -31,3 +31,19 @@ def test_identity_only():
     for action in ("approve", "register", "submit", "cancel", "read"):
         with pytest.raises(PermissionError):
             verify(cfg, "worker", "nonce", packet(action))
+
+
+def test_service_probe_uses_config(monkeypatch):
+    from trading_server.strategy_identity import probe
+
+    monkeypatch.setenv("INVOCATION_ID", "b" * 32)
+    calls = []
+
+    def respond(self, action, review):
+        assert action == "identify" and review["instance"] == "channel_probe"
+        calls.append(review["run"])
+        return dict(binding=digest(review), trading=False, server="live")
+
+    monkeypatch.setattr(StrategyClient, "call", respond)
+    probe(dict(audience="local", instance="channel_probe"))
+    assert calls == ["b" * 32] * 2

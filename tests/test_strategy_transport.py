@@ -36,7 +36,7 @@ def certificates(folder):
             .issuer_name(parent[0].subject if parent else subject)
             .serial_number(x509.random_serial_number())
             .not_valid_before(now - timedelta(minutes=1))
-            .not_valid_after(now + timedelta(minutes=10))
+            .not_valid_after(now + timedelta(seconds=-10 if name == "expired" else 600))
             .add_extension(
                 x509.BasicConstraints(ca=parent is None, path_length=None), True
             )
@@ -73,6 +73,7 @@ def certificates(folder):
     create("localhost", ca)
     client = create("worker", ca)
     create("another", ca)
+    create("expired", ca)
     return (
         "tls:"
         + hashlib.sha256(client[0].public_bytes(serialization.Encoding.DER)).hexdigest()
@@ -162,6 +163,14 @@ def exercise(folder, local):
         assert client.call("check")["ok"]
         assert client.read("accounts")["items"][0]["available"] == 1
         if not local:
+            client.cfg = worker | dict(
+                cert=str(folder / "expired.crt"), key=str(folder / "expired.key")
+            )
+            try:
+                client.call("check")
+                raise AssertionError("expired certificate")
+            except (OSError, PermissionError):
+                pass
             client.cfg = worker | dict(server_name="wrong.invalid")
             try:
                 client.call("check")

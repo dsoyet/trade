@@ -156,7 +156,9 @@ def serve(cfg, persistent=False):
 def probe(cfg):
     client = StrategyClient(
         cfg,
-        dict(instance=sys.argv[3], run=os.environ["INVOCATION_ID"], pid=os.getpid()),
+        dict(
+            instance=cfg["instance"], run=os.environ["INVOCATION_ID"], pid=os.getpid()
+        ),
     )
     results = []
     for _ in range(2):
@@ -180,6 +182,6 @@ if __name__ == "__main__":
     elif sys.argv[1] == "probe":
         if "socket" not in cfg and os.environ.get("CREDENTIALS_DIRECTORY"):
             cfg["key"] = str(Path(os.environ["CREDENTIALS_DIRECTORY"]) / "identity.key")
-        probe(cfg)
+        probe(dict(cfg, instance=sys.argv[3]))
     else:
         raise SystemExit(2)
