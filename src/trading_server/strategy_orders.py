@@ -46,6 +46,9 @@ class StrategyOrders(OrderRpc):
             return call.process(peer, challenge, packet)
         except (
             ValueError,
+            SyntaxError,
+            RecursionError,
+            OverflowError,
             KeyError,
             PermissionError,
             TypeError,
@@ -97,6 +100,11 @@ class StrategyOrders(OrderRpc):
                 "SELECT * FROM strategy_pending WHERE run=?", (review["run"],)
             ).fetchone()
             require(tuple(row) == values, "INSTANCE_CONFLICT")
+            if "source" in body["args"]:
+                from .strategy_review import submitted
+
+                require(inserted.rowcount == 1, "INSTANCE_CONFLICT")
+                submitted(self, db, peer, body["args"])
             if inserted.rowcount:
                 self.audit(
                     db,
@@ -117,10 +125,41 @@ class StrategyOrders(OrderRpc):
         )
         if body["action"] == "register":
             return self.register(peer, challenge, body, signature)
-        with closing(self.connect()) as db:
+        with closing(self.connect()) as db, db:
+            if body["action"] in ("check", "retire"):
+                db.execute("BEGIN IMMEDIATE")
             grant = db.execute(
                 "SELECT * FROM strategy_grants WHERE run=?", (body["run"],)
             ).fetchone()
+            if not grant and body["action"] in ("check", "retire"):
+                pending = db.execute(
+                    "SELECT * FROM strategy_pending WHERE run=? AND peer=?",
+                    (body["run"], peer),
+                ).fetchone()
+                if pending:
+                    review = json.loads(pending["review"])
+                    require(body["binding"] == digest(review), "BINDING_CHANGED")
+                    Ed25519PublicKey.from_public_bytes(
+                        bytes.fromhex(review["public_key"])
+                    ).verify(
+                        bytes.fromhex(signature), encode([VERSION, challenge, body])
+                    )
+                    row = db.execute(
+                        "SELECT decision FROM strategy_reviews WHERE run=?",
+                        (body["run"],),
+                    ).fetchone()
+                    if row:
+                        require(row["decision"] == "pending", "DENIED")
+                        db.execute(
+                            "UPDATE strategy_reviews SET seen=?,decision=? WHERE run=? AND decision='pending'",
+                            (
+                                time(),
+                                "stopped" if body["action"] == "retire" else "pending",
+                                body["run"],
+                            ),
+                        )
+                        if body["action"] == "retire":
+                            return {"ok": True}
         require(grant and grant["peer"] == peer, "NO_GRANT")
         review = json.loads(grant["review"])
         require(

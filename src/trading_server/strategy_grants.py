@@ -113,6 +113,8 @@ def validate(review):
 def init(db):
     db.execute("""CREATE TABLE IF NOT EXISTS strategy_pending(
         run TEXT PRIMARY KEY, review TEXT NOT NULL, peer TEXT NOT NULL, account_hash TEXT NOT NULL)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS strategy_reviews(
+        run TEXT PRIMARY KEY, document TEXT NOT NULL, seen REAL NOT NULL, decision TEXT NOT NULL)""")
     db.execute("""CREATE TABLE IF NOT EXISTS strategy_grants(
         run TEXT PRIMARY KEY,review TEXT NOT NULL,peer TEXT NOT NULL,account_hash TEXT NOT NULL,
         expires INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0)""")

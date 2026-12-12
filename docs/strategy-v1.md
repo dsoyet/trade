@@ -22,6 +22,12 @@
 
 运行 uv run --no-sync pytest -q 和 uv run --no-sync ruff check src tests。tests/test_strategy_orders.py 复用原生 Portfolio 适配器并替换 REST 发送，覆盖交易、委托归属、重复请求、账户切换、权限范围、重启和不确定结果。tests/test_strategy_transport.py 在 Windows 回环和隔离 Linux 中验证双向 TLS，Linux 另测 Unix 身份。Strategy Server 仓库 tests/domestic_channel.py 使用 ScriptTrader、交易校验器和 QMT 适配器，券商 SDK 为替身。尚未验证实际跨主机网络、生产证书、真实撮合与国内交易时段行情。
 
+## Phase 6A 独立审核
+
+strategy_identity daemon 是独立常驻身份服务。仅允许 identify，逐连接验证 TLS 客户端证书指纹或 Unix UID、PID，再核对随机挑战和在用交易服务标识。它没有执行或审批入口。
+
+隔离环境中，签名 register 可附带 source、metadata 和 resume。验证来源、版本、AST 字面量和 scope 后建立待审记录。签名 check 刷新待审实例活动时间，retire 关闭申请。strategy_approval.create 是由 Trading Server 持有的独立 ASGI 应用工厂，仅在测试显式装配，额外测试依赖 FastAPI、PyJWT 和 httpx。独立客户端用授权码、PKCE 和近期双因素认证核对固定主体。一次性 POST 复查活动实例、账户、品种、权限、版本、期限与审批内容。审批不通过普通 RPC，既有本机 revoke 不变。测试见 strategy-server/tests/domestic_channel.py。禁止在生产挂载。
+
 ## 显式恢复的只读核对
 
 仅签名策略通道支持 reconcile(previous_run)。要求新运行独立获批，旧运行已撤销或到期，同实例、源码、区域、账户指纹与范围，具备持仓、委托及成交读取权限。按当前账户读取实时持仓、已初始化委托及成交，核对该实例跨运行的非终态意图，返回 positions、active_orders、trades、unsettled 四个计数。核对不下单、不撤单、不转移委托所有权。运行器遇到错误、活动委托或未决意图即阻止恢复。旧服务不支持时同样阻止。普通 RPC 和 MCP 不变。

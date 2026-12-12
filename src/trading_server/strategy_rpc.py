@@ -49,7 +49,7 @@ class StrategyListener:
                             )
                         challenge = secrets.token_hex(32)
                         sock.sendall(encode(challenge) + b"\n")
-                        packet = frame(stream, 32768)
+                        packet = frame(stream, 1024 * 1024)
                         result = engine.handle(peer, challenge, packet)
                         sock.sendall(encode(result) + b"\n")
                 except (OSError, ValueError, TypeError, RecursionError):
