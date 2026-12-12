@@ -62,7 +62,7 @@ def create(engine, issuer, origin, client, back, transport=None):
         response.headers.update(
             {
                 "Cache-Control": "no-store",
-                "Referrer-Policy": "no-referrer",
+                "Referrer-Policy": "strict-origin",
                 "X-Frame-Options": "DENY",
                 "Content-Security-Policy": "default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'; style-src 'unsafe-inline'",
             }
@@ -239,6 +239,11 @@ def create(engine, issuer, origin, client, back, transport=None):
             )
         except (ValueError, TypeError, KeyError, PermissionError):
             raise HTTPException(403) from None
-        return RedirectResponse(back + "#" + data["instance"], 303)
+        # A cross-origin 303 after POST is blocked by Chromium's form-action self.
+        # Commit a local response, then navigate with GET to the fixed Manager.
+        target = escape(back + "#" + data["instance"])
+        return HTMLResponse(
+            f'<meta charset="utf-8"><meta http-equiv="refresh" content="0;url={target}"><a href="{target}">返回策略</a>'
+        )
 
     return app
