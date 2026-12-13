@@ -406,6 +406,13 @@ class OrderRpc:
             gate.cancel_order(native.create_cancel_request())
 
     def execute(self, actor, scopes, expires, action, payload, order, permission, request_id):
+        def check():
+            if not self.permissions(actor, scopes, expires, order["gateway"], order["account"])["actions"][action]:
+                raise PermissionError("TRADING_ACTION_FORBIDDEN")
+
+        return self.execute_once(actor, action, payload, order, permission, request_id, check)
+
+    def execute_once(self, actor, action, payload, order, permission, request_id, check):
         digest = request_id
         gate = self.runtime.main.gateways[order["gateway"]]
         with closing(self.connect()) as db, db:
@@ -423,8 +430,7 @@ class OrderRpc:
             self.audit(db, actor, action, order, "INTENT_RECORDED", digest)
 
         try:
-            if not self.permissions(actor, scopes, expires, order["gateway"], order["account"])["actions"][action]:
-                raise PermissionError("TRADING_ACTION_FORBIDDEN")
+            check()
             self.dispatch(action, gate, plan, evidence)
             evidence["gateway_received"] = True
             state = "PENDING"

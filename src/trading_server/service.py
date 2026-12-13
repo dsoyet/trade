@@ -202,7 +202,7 @@ class Runtime:
                 from .order_rpc import LocalOrderListener
 
                 self.order_rpc = LocalOrderListener(self, cfg["order_rpc"])
-            if cfg.get("strategy_rpc", {}).get("enabled") is True:
+            if "strategy_rpc" in cfg:
                 from .strategy_rpc import StrategyListener
 
                 self.strategy_rpc = StrategyListener(self, cfg["strategy_rpc"])
