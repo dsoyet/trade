@@ -107,8 +107,11 @@ def test_no_replay_and_native_parameters(tmp_path):
     gate.hedged = True
     with pytest.raises(ValueError, match="ONE_WAY"):
         orders.route("send_order", uuid4().hex, G, payload)
+    orders.route("send_order", uuid4().hex, G, payload | {"reduce_only": False})
+    assert gate.prepare_order.call_args.args[0].offset.name == "CLOSE"
+    gate.place_prepared_order.reset_mock()
     gate.hedged = False
     gate.prepare_order.side_effect = ValueError("INVALID_PRICE_TICK_OR_RANGE")
     with pytest.raises(ValueError, match="INVALID_PRICE"):
         orders.route("send_order", uuid4().hex, G, order())
-    gate.place_prepared_order.assert_called_once()
+    gate.place_prepared_order.assert_not_called()

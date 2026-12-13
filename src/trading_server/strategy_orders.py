@@ -112,7 +112,7 @@ class StrategyOrders(OrderRpc):
                 or order["time_in_force"] != tif[order["order_type"]]
                 or order["post_only"]
                 and order["order_type"] != "LIMIT"
-                or order["reduce_only"] != (order["offset"] == "CLOSE")
+                or (order["reduce_only"] and order["offset"] != "CLOSE")
                 or order["order_type"] == "MARKET"
                 and order["price"] is not None
             ):
