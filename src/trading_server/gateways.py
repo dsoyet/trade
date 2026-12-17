@@ -448,6 +448,9 @@ def instrument(gateway, kind, status, policy, collision_check, position_complete
     if kind == "ctp":
         from vnpy_ctp.gateway.ctp_gateway import symbol_contract_map
 
+        from .commission import CommissionQuery
+
+        gateway.commission = CommissionQuery(gateway.td_api)
         trading_day = None
         before(
             gateway.td_api,

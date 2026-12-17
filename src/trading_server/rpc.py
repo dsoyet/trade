@@ -59,6 +59,7 @@ class CentralRpcEngine(RpcEngine):
             self.server.register(read_record)
         self.server.register(self.get_gateway_snapshot)
         self.server.register(self.resolve_contract)
+        self.server.register(self.get_commission_rate)
         self.server.register(self.get_server_status)
         self.server.register(self.get_income_capability)
         self.server.register(self.get_income_history)
@@ -166,6 +167,16 @@ class CentralRpcEngine(RpcEngine):
 
     def get_server_status(self):
         return self.main_engine.runtime.snapshot()
+
+    def get_commission_rate(self, gateway, vt_symbol):
+        target = self.main_engine.gateways.get(gateway)
+        if target is None:
+            raise ValueError("UNKNOWN_GATEWAY")
+        query = getattr(target, "commission", None)
+        if query is None:
+            raise NotImplementedError("COMMISSION_UNSUPPORTED")
+        return query.fetch(gateway, vt_symbol, self.main_engine.get_contract,
+                           self.read_on_event_thread)
 
     def resolve_contract(self, gateway_name, vt_symbol):
         if not isinstance(vt_symbol, str) or not 1 <= len(vt_symbol) <= 64:
