@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)]
-    [ValidateSet('install','deploy','update','start','stop','restart','status','verify','rollback')]
+    [ValidateSet('install','deploy','update','start','stop','restart','status','verify','rollback','reconcile')]
     [string]$Action,
     [ValidatePattern('^[0-9a-f]{40}$')][string]$Revision,
     [string]$EncryptedSettings,
@@ -10,6 +10,7 @@ param(
     [string]$QmtWheelHouse,
     [string]$QmtTradingPolicy,
     [string]$QmtTradingWheelHouse,
+    [switch]$ReuseEnvironment,
     [switch]$Offline,
     [string]$ProjectGitConfig,
     [string]$ListenAddress = '127.0.0.1',
@@ -213,6 +214,90 @@ function Write-ServiceXml($Rev) {
     [IO.File]::WriteAllText($xmlPath, $text, [Text.UTF8Encoding]::new($false))
 }
 
+function Get-LaunchRecord([string]$Path) {
+    $file = Get-Item -LiteralPath $Path
+    $launch = ([xml][IO.File]::ReadAllText($file.FullName)).service
+    $src = [string]($launch.env | Where-Object name -eq 'PYTHONPATH').value
+    $rev = Split-Path (Split-Path $src) -Leaf
+    $exe = [string]$launch.executable
+    $envDir = Split-Path (Split-Path $exe)
+    $envId = Split-Path $envDir -Leaf
+    if ($rev -notmatch '^[a-f0-9]{40}$' -or $envId -notmatch '^[a-f0-9]{40}$' -or
+        $src -ne "$releases\$rev\src" -or $exe -ne "$runtime\$envId\Scripts\python.exe" -or
+        $launch.arguments -notmatch '^(-m trading_server.cli run --config )"([^"]+)"$') { throw 'Invalid service launch paths' }
+    $cfgPath = $Matches[2]
+    if ((Split-Path $cfgPath) -ne $configDir -or $launch.stoparguments -notmatch '^"([^"]+)" ') { throw 'Invalid launch configuration' }
+    $stopPath = $Matches[1]
+    foreach ($f in @("$src\trading_server\cli.py",$exe,$cfgPath,$stopPath,$launch.stopexecutable)) {
+        if (!(Test-Path -LiteralPath $f -PathType Leaf)) { throw 'Incomplete launch resources' }
+    }
+    $version = [IO.File]::ReadAllText("$envDir\pyvenv.cfg")
+    if ($version -notmatch '(?m)^version(_info)?\s*=\s*([0-9.]+)') { throw 'Unknown interpreter' }
+    $pyVersion = $Matches[2]
+    $hash = (Get-FileHash -LiteralPath $file.FullName).Hash
+    return [ordered]@{
+        revision=$rev; source_commit=$rev; environment_revision=$envId
+        environment_version="python-$pyVersion/$envId"; executable=$exe; config_path=$cfgPath
+        config_sha256=(Get-FileHash -LiteralPath $cfgPath).Hash
+        deployed_at=$file.LastWriteTimeUtc.ToString('o'); launch_sha256=$hash
+        launch_path=(Join-Path $deployment "launch-$hash.xml")
+    }
+}
+
+function Save-Launch([string]$Path) {
+    $record = Get-LaunchRecord $Path
+    if (!(Test-Path -LiteralPath $record.launch_path)) { Copy-Item -LiteralPath $Path -Destination $record.launch_path }
+    if ((Get-FileHash -LiteralPath $record.launch_path).Hash -ne $record.launch_sha256) { throw 'Launch archive mismatch' }
+    return $record
+}
+
+function Assert-Running($Record) {
+    $live = Wait-Ready
+    if ($live.source_commit -and ($live.source_commit -ne $Record.source_commit -or
+        $live.environment_version -ne $Record.environment_version -or !$live.deployed_at -or
+        [Math]::Abs(([DateTimeOffset]$live.deployed_at - [DateTimeOffset]$Record.deployed_at).TotalMilliseconds) -gt 1)) {
+        throw 'Runtime release mismatch'
+    }
+    if (!$live.source_commit -and (Test-Path "$releases\$($Record.revision)\src\trading_server\release.py")) {
+        throw 'Missing release stamp'
+    }
+}
+
+function Assert-Archive($Record) {
+    $saved = Get-LaunchRecord $Record.launch_path
+    foreach ($keyName in 'source_commit','environment_version','launch_sha256','config_sha256','config_path','executable') {
+        if ($saved[$keyName] -ne $Record.$keyName) { throw "Rollback resource mismatch: $keyName" }
+    }
+}
+
+function Switch-Launch([string]$Target, $Before) {
+    $after = Get-LaunchRecord $Target
+    Assert-Archive $Before
+    if ($after.launch_sha256 -eq $Before.launch_sha256) { throw 'Already active' }
+    $backupXml = Join-Path $deployment "before-$($after.revision).xml"
+    Copy-Item -LiteralPath $xmlPath -Destination $backupXml -Force
+    $prior = if (Test-Path $previous) { [IO.File]::ReadAllText($previous) | ConvertFrom-Json }
+    Stop-Service $service
+    try {
+        [IO.File]::WriteAllBytes($xmlPath,[IO.File]::ReadAllBytes($Target))
+        Start-Service $service
+        $record = Save-Launch $xmlPath
+        Assert-Running $record
+        Write-JsonFile $previous $Before
+        Write-JsonFile $current $record
+    } catch {
+        Stop-Service $service
+        Copy-Item -LiteralPath $Before.launch_path -Destination $xmlPath -Force
+        (Get-Item $xmlPath).LastWriteTimeUtc = ([DateTimeOffset]$Before.deployed_at).UtcDateTime
+        Start-Service $service
+        Assert-Running $Before
+        if ($prior) { Write-JsonFile $previous $prior }
+        Write-JsonFile $current $Before
+        throw
+    }
+    $record | ConvertTo-Json
+}
+
 function Wait-Ready {
     $statusPath = Join-Path $data 'status.json'
     for ($i=0; $i -lt 40; $i++) {
@@ -245,7 +330,11 @@ if ($Action -in 'start','stop','restart','status','verify') {
         'restart' { Restart-Service $service; Wait-Ready | ConvertTo-Json -Depth 8 }
         'status' {
             $state = Get-Service $service
-            if ($state.Status -eq 'Running') { Wait-Ready | ConvertTo-Json -Depth 8 }
+            if ($state.Status -eq 'Running') {
+                $actual = Get-LaunchRecord $xmlPath
+                Assert-Running $actual
+                $actual | ConvertTo-Json
+            }
             else { $state }
         }
         'verify' { Wait-Ready | ConvertTo-Json -Depth 8 }
@@ -256,11 +345,43 @@ if ($Action -in 'start','stop','restart','status','verify') {
 $guard = [Threading.Mutex]::new($false, 'Global\TradingServerDeployment')
 if (!$guard.WaitOne(0)) { $guard.Dispose(); throw 'Another deployment is in progress' }
 try {
-    if ($Action -eq 'rollback') {
-        $plan = Get-Content -LiteralPath $previous -Raw | ConvertFrom-Json
-        $Revision = $plan.revision
-        if ($Revision -notmatch '^[0-9a-f]{40}$') { throw 'Invalid rollback revision' }
-    } else {
+    if ($Action -eq 'reconcile' -or $ReuseEnvironment -or ($Action -eq 'rollback' -and (Test-Path $previous))) {
+        $before = Save-Launch $xmlPath
+        Assert-Running $before
+        if ($Action -eq 'reconcile') {
+            $prior = Save-Launch (Join-Path $deployment "before-$($before.revision).xml")
+            if ($prior.launch_sha256 -eq $before.launch_sha256 -or
+                [DateTimeOffset]$prior.deployed_at -ge [DateTimeOffset]$before.deployed_at) { throw 'Invalid predecessor' }
+            foreach ($path in $current,$previous) {
+                if ((Test-Path $path) -and !(Test-Path "$path.pre-reconcile")) { Copy-Item $path "$path.pre-reconcile" }
+            }
+            Write-JsonFile $previous $prior
+            Write-JsonFile $current $before
+            $before | ConvertTo-Json
+            return
+        }
+        $recorded = [IO.File]::ReadAllText($current) | ConvertFrom-Json
+        Assert-Archive $recorded
+        if ($recorded.launch_sha256 -ne $before.launch_sha256) { throw 'Reconcile running deployment first' }
+        if ($Action -eq 'rollback') {
+            $prior = [IO.File]::ReadAllText($previous) | ConvertFrom-Json
+            Assert-Archive $prior
+            Switch-Launch $prior.launch_path $before
+            return
+        }
+        if ($Action -ne 'update' -or !$Revision) { throw 'Use update with a staged Revision' }
+        foreach ($name in 'uv.lock','pyproject.toml') {
+            if ((Get-FileHash "$releases\$Revision\$name").Hash -ne
+                (Get-FileHash "$releases\$($before.revision)\$name").Hash) { throw "Changed dependency input: $name" }
+        }
+        $candidate = Join-Path $deployment "candidate-$Revision.xml"
+        $text = [IO.File]::ReadAllText($xmlPath).Replace("$releases\$($before.revision)\src","$releases\$Revision\src")
+        [IO.File]::WriteAllText($candidate,$text,[Text.UTF8Encoding]::new($false))
+        if ((Get-LaunchRecord $candidate).revision -ne $Revision) { throw 'Incorrect staged revision' }
+        Switch-Launch $candidate $before
+        return
+    }
+    if ($Action -eq 'rollback') { throw 'No validated previous release' } else {
         if (!(Test-Path -LiteralPath $key)) { throw 'Expected an existing host age key' }
         if ($ListenAddress -ne '127.0.0.1') {
             $localIp = [Net.IPAddress]::Parse($ListenAddress)
@@ -317,7 +438,9 @@ try {
             throw 'Trading policy requires one OAuth subject, a stop file path and the existing service credential'
         }
     }
-    $old = if (Test-Path -LiteralPath $current) { Get-Content -LiteralPath $current -Raw | ConvertFrom-Json }
+    $old = if (Test-Path -LiteralPath $xmlPath) { Save-Launch $xmlPath }
+    $oldPrevious = if (Test-Path $previous) { [IO.File]::ReadAllText($previous) | ConvertFrom-Json }
+    $config = Join-Path $configDir ("server-$Revision-" + [guid]::NewGuid().ToString('N') + '.json')
     if (Get-Service $service -ErrorAction SilentlyContinue) { Stop-Service $service }
     try {
         $cfg = [ordered]@{
@@ -328,7 +451,7 @@ try {
             gateways=@(@{name='CTP_LIVE';kind='ctp';enabled=$true;auto_connect=$true;setting_file=$encrypted;setting_sops=$true})
         }
         if ($plan.qmt_launch_config) {
-            $qmtFile = Join-Path $configDir 'qmt-junzhi.json'
+            $qmtFile = "$config.qmt.json"
             Write-JsonFile $qmtFile @{
                 launch_config=$plan.qmt_launch_config
             }
@@ -361,27 +484,25 @@ try {
             }
         }
         Start-Service $service
-        $evidence = Wait-Ready
-        if ($evidence.source_commit -and $evidence.source_commit -ne $Revision) {
-            throw 'Running source does not match requested revision'
-        }
-        if ($old -and ($old.revision -ne $Revision -or $old.listen -ne $plan.listen -or $old.peer -ne $plan.peer -or
-                      $old.qmt_trading_policy -ne $plan.qmt_trading_policy)) {
-            Write-JsonFile $previous $old
-        }
-        $record = [ordered]@{node=$plan.node;revision=$Revision;versions=$plan.versions;config_version=$plan.config_version;listen=$plan.listen;peer=$plan.peer;qmt_launch_config=$plan.qmt_launch_config;qmt_trading_policy=$plan.qmt_trading_policy;deployed_at=[DateTime]::UtcNow.ToString('o');service='Running';result='success'}
+        $record = Save-Launch $xmlPath
+        Assert-Running $record
+        if ($record.source_commit -ne $Revision) { throw 'Incorrect active source' }
+        if ($old) { Write-JsonFile $previous $old }
         Write-JsonFile $current $record
         Write-JsonFile (Join-Path $deployment 'last-attempt.json') $record
         $management = Join-Path (Join-Path $releases $Revision) 'scripts\windows\service.ps1'
         Copy-Item -LiteralPath $management -Destination (Join-Path $scripts 'service.ps1') -Force
-        $evidence | ConvertTo-Json -Depth 8
+        $record | ConvertTo-Json -Depth 8
     } catch {
         Write-JsonFile (Join-Path $deployment 'last-attempt.json') @{revision=$Revision;deployed_at=[DateTime]::UtcNow.ToString('o');result='failed'}
-        if ($old -and $Action -ne 'rollback') {
-            Write-JsonFile $previous $old
-            $guard.ReleaseMutex()
-            try { & $PSCommandPath -Action rollback -PreserveFirewall:$PreserveFirewall }
-            finally { [void]$guard.WaitOne() }
+        if ($old) {
+            Stop-Service $service
+            Copy-Item -LiteralPath $old.launch_path -Destination $xmlPath -Force
+            (Get-Item $xmlPath).LastWriteTimeUtc = ([DateTimeOffset]$old.deployed_at).UtcDateTime
+            Start-Service $service
+            Assert-Running $old
+            if ($oldPrevious) { Write-JsonFile $previous $oldPrevious }
+            Write-JsonFile $current $old
         }
         throw
     }
