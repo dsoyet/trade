@@ -13,6 +13,7 @@ from filelock import FileLock
 from .bootstrap import prepare
 from .config import settings
 from .market_leases import MarketLeases
+from .release import runtime_release
 from .safety import Policy
 from .status import Status
 from .income import IncomeLedger, TYPES
@@ -23,6 +24,7 @@ from .time_semantics import rpc_record
 class Runtime:
     def __init__(self, cfg):
         self.cfg = cfg
+        self.release = runtime_release(cfg.get("_config_path"))
         self.root = Path(cfg["runtime"])
         self.root.mkdir(parents=True, exist_ok=True)
         self.lock = FileLock(self.root / "server.lock", timeout=0)
@@ -489,6 +491,7 @@ class Runtime:
                     ),
                 )
         return dict(
+            **self.release,
             instance_id=self.instance_id,
             pid=os.getpid(),
             mode=self.cfg.get("mode", "headless"),

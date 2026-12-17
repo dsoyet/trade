@@ -21,6 +21,9 @@ def test_headless_status_and_instance_scoped_stop(tmp_path):
     try:
         wait_for(lambda: path.exists(), 10)
         current = json.loads(path.read_text(encoding="utf-8"))
+        assert current["environment_version"].startswith("python-")
+        assert current["deployed_at"] is None
+        assert "source_commit" in current
         assert current["pid"] > 0 and not current["stopping"] and current["readonly"]
         subprocess.run(
             command + ["stop", "--config", config],

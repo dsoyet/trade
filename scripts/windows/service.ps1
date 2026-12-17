@@ -219,13 +219,17 @@ function Wait-Ready {
         if ((Get-Service $service).Status -eq 'Running' -and (Test-Path -LiteralPath $statusPath)) {
             try {
                 $snap = Get-Content -LiteralPath $statusPath -Raw -Encoding UTF8 | ConvertFrom-Json
-                $configured = Get-Content -LiteralPath $config -Raw -Encoding UTF8 | ConvertFrom-Json
+                $launch = ([xml](Get-Content -LiteralPath $xmlPath -Raw -Encoding UTF8)).service
+                if ($launch.arguments -notmatch '--config "([^"]+)"$') { throw 'Missing active config' }
+                $configured = Get-Content -LiteralPath $Matches[1] -Raw -Encoding UTF8 | ConvertFrom-Json
                 $address = ([Uri]$configured.rpc.rep).Host
                 $listeners = @(Get-NetTCPConnection -State Listen -LocalPort 4101,4102 -ErrorAction SilentlyContinue)
                 $expectedReadOnly = !$configured.allow_trading
                 if ($snap.rpc_active -and $snap.readonly -eq $expectedReadOnly -and !$snap.stopping -and
-                    @($listeners | Where-Object LocalAddress -eq $address).Count -eq 2) {
-                    return [ordered]@{ service='Running'; address=$address; rpc=$true; readonly=$snap.readonly; gateway=$snap.gateways.CTP_LIVE }
+                    @($listeners | Where-Object { $_.LocalAddress -eq $address -and $_.OwningProcess -eq $snap.pid }).Count -eq 2) {
+                    return [ordered]@{ service='Running'; address=$address; rpc=$true; readonly=$snap.readonly; gateway=$snap.gateways.CTP_LIVE
+                        source_commit=$snap.source_commit; environment_version=$snap.environment_version
+                        deployed_at=$snap.deployed_at }
                 }
             } catch { }
         }
@@ -239,7 +243,11 @@ if ($Action -in 'start','stop','restart','status','verify') {
         'start' { Start-Service $service; Wait-Ready | ConvertTo-Json -Depth 8 }
         'stop' { Stop-Service $service; (Get-Service $service).Status }
         'restart' { Restart-Service $service; Wait-Ready | ConvertTo-Json -Depth 8 }
-        'status' { Get-Service $service; Get-Content -LiteralPath $current -Raw }
+        'status' {
+            $state = Get-Service $service
+            if ($state.Status -eq 'Running') { Wait-Ready | ConvertTo-Json -Depth 8 }
+            else { $state }
+        }
         'verify' { Wait-Ready | ConvertTo-Json -Depth 8 }
     }
     return
@@ -354,6 +362,9 @@ try {
         }
         Start-Service $service
         $evidence = Wait-Ready
+        if ($evidence.source_commit -and $evidence.source_commit -ne $Revision) {
+            throw 'Running source does not match requested revision'
+        }
         if ($old -and ($old.revision -ne $Revision -or $old.listen -ne $plan.listen -or $old.peer -ne $plan.peer -or
                       $old.qmt_trading_policy -ne $plan.qmt_trading_policy)) {
             Write-JsonFile $previous $old
